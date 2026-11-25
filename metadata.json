@@ -1,0 +1,6 @@
+{
+  "name": "PUMPAKTAB",
+  "description": "Penilaian, Analitik, Sinkronisasi Google Sheet, & Surat-Menyurat Ujian Madrasah Diniyyah Al-Rifa'ie 2",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

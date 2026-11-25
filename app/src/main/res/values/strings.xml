@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">PUMPAKTAB</string>
+    <string name="app_subtitle">Madrasah Diniyyah Al-Rifa\'ie 2</string>
+    <string name="notif_channel_sync_name">Pembaruan Database &amp; Sinkronisasi</string>
+    <string name="notif_channel_sync_desc">Notifikasi instan saat ada data baru dari Google Sheet atau sinkronisasi selesai</string>
+    <string name="notif_channel_reminder_name">Pengingat Surat &amp; Dokumen</string>
+    <string name="notif_channel_reminder_desc">Pengingat otomatis tenggat dan tindak lanjut penerima surat resmi</string>
+</resources>
