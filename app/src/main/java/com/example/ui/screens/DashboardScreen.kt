@@ -336,14 +336,14 @@ fun DashboardScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     RankHighlightTile(
                         label = "Kelas Terbaik",
-                        title = analytics.overallBestClass?.classId ?: "-",
+                        title = analytics.overallBestClass?.let { "${it.classId} (${it.bestGenderLabel})" } ?: "-",
                         metric = analytics.overallBestClass?.let { "${it.successRate}% • ${String.format(Locale.US, "%.2f", it.avgPoints)}pt" } ?: "-",
                         isBest = true,
                         modifier = Modifier.weight(1f)
                     )
                     RankHighlightTile(
                         label = "Kelas Terburuk",
-                        title = analytics.overallWorstClass?.classId ?: "-",
+                        title = analytics.overallWorstClass?.let { "${it.classId} (${it.worstGenderLabel})" } ?: "-",
                         metric = analytics.overallWorstClass?.let { "${it.successRate}% • ${String.format(Locale.US, "%.2f", it.avgPoints)}pt" } ?: "-",
                         isBest = false,
                         modifier = Modifier.weight(1f)
@@ -362,14 +362,14 @@ fun DashboardScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     RankHighlightTile(
                         label = "Angkatan Terbaik",
-                        title = analytics.overallBestAngkatan?.angkatan ?: "-",
+                        title = analytics.overallBestAngkatan?.let { "${it.angkatan} (${it.bestGenderLabel})" } ?: "-",
                         metric = analytics.overallBestAngkatan?.let { "${it.successRate}% • ${String.format(Locale.US, "%.2f", it.avgPoints)}pt" } ?: "-",
                         isBest = true,
                         modifier = Modifier.weight(1f)
                     )
                     RankHighlightTile(
                         label = "Angkatan Terburuk",
-                        title = analytics.overallWorstAngkatan?.angkatan ?: "-",
+                        title = analytics.overallWorstAngkatan?.let { "${it.angkatan} (${it.worstGenderLabel})" } ?: "-",
                         metric = analytics.overallWorstAngkatan?.let { "${it.successRate}% • ${String.format(Locale.US, "%.2f", it.avgPoints)}pt" } ?: "-",
                         isBest = false,
                         modifier = Modifier.weight(1f)
@@ -644,24 +644,38 @@ private fun PerAngkatanRow(grade: AngkatanRankingItem) {
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(grade.angkatan, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (grade.genderLabel == "Putra" || grade.genderLabel == "Putri") {
+                        "${grade.angkatan} (${grade.genderLabel})"
+                    } else {
+                        grade.angkatan
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
                 Text(
                     "Sukses ${grade.successRate}% (${String.format(Locale.US, "%.2f", grade.avgPoints)}pt)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Terbaik: ${grade.bestClass?.classId ?: "-"} (${grade.bestClass?.successRate ?: 0}%)",
+                    text = grade.bestClass?.let { "Terbaik: ${it.classId} (${it.bestGenderLabel}) • ${it.successRate}%" } ?: "Terbaik: -",
                     style = MaterialTheme.typography.labelMedium,
-                    color = semantic.success
+                    color = semantic.success,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
-                    "Terburuk: ${grade.worstClass?.classId ?: "-"} (${grade.worstClass?.successRate ?: 0}%)",
+                    text = grade.worstClass?.let { "Terburuk: ${it.classId} (${it.worstGenderLabel}) • ${it.successRate}%" } ?: "Terburuk: -",
                     style = MaterialTheme.typography.labelMedium,
-                    color = semantic.danger
+                    color = semantic.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }

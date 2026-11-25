@@ -81,6 +81,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import coil.compose.AsyncImage
 import com.example.core.BiometricAuthHelper
+import com.example.core.FeedTimeFormatter
 import com.example.data.local.FeedPostEntity
 import com.example.data.local.UserAccountEntity
 import com.example.domain.CurriculumData
@@ -92,6 +93,7 @@ import com.example.ui.components.ThemePickerSheet
 import com.example.ui.theme.AppThemePreset
 import com.example.ui.theme.LocalPumpaktabColors
 import kotlinx.coroutines.delay
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -336,8 +338,9 @@ fun LoginScreen(
                                 shadowElevation = 4.dp
                             ) {
                                 Box {
+                                    val galleryImageModel: Any? = post.imageUrl?.let { if (it.startsWith("/")) File(it) else it }
                                     AsyncImage(
-                                        model = post.imageUrl,
+                                        model = galleryImageModel,
                                         contentDescription = post.text,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
@@ -360,7 +363,7 @@ fun LoginScreen(
                                             .padding(14.dp)
                                     ) {
                                         Text(
-                                            text = "${post.authorRole} • ${post.timeLabel}",
+                                            text = "${post.authorRole} • ${FeedTimeFormatter.formatRelativeRealtime(post.createdAt, nowMillis, post.timeLabel)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFF7DD3FC)
                                         )
@@ -466,15 +469,16 @@ fun LoginScreen(
                                 }
                             }
                             Text(
-                                text = post.timeLabel,
+                                text = FeedTimeFormatter.formatRelativeRealtime(post.createdAt, nowMillis, post.timeLabel),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         if (!post.imageUrl.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(10.dp))
+                            val feedImageModel: Any = if (post.imageUrl.startsWith("/")) File(post.imageUrl) else post.imageUrl
                             AsyncImage(
-                                model = post.imageUrl,
+                                model = feedImageModel,
                                 contentDescription = post.text,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier

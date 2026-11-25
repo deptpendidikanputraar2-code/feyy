@@ -25,6 +25,7 @@ data class UserPrefsState(
     val appLogoPath: String = "",
     val blangkoLogoPath: String = "",
     val profilePhotoPath: String = "",
+    val userProfilePhotosJson: String = "{}",
     val appBackgroundPath: String = ""
 )
 
@@ -40,6 +41,7 @@ class SettingsPreferences(private val context: Context) {
         val APP_LOGO_PATH = stringPreferencesKey("app_logo_path")
         val BLANGKO_LOGO_PATH = stringPreferencesKey("blangko_logo_path")
         val PROFILE_PHOTO_PATH = stringPreferencesKey("profile_photo_path")
+        val USER_PROFILE_PHOTOS_JSON = stringPreferencesKey("user_profile_photos_json")
         val APP_BACKGROUND_PATH = stringPreferencesKey("app_background_path")
     }
 
@@ -55,6 +57,7 @@ class SettingsPreferences(private val context: Context) {
             appLogoPath = prefs[Keys.APP_LOGO_PATH] ?: "",
             blangkoLogoPath = prefs[Keys.BLANGKO_LOGO_PATH] ?: "",
             profilePhotoPath = prefs[Keys.PROFILE_PHOTO_PATH] ?: "",
+            userProfilePhotosJson = prefs[Keys.USER_PROFILE_PHOTOS_JSON] ?: "{}",
             appBackgroundPath = prefs[Keys.APP_BACKGROUND_PATH] ?: ""
         )
     }
@@ -89,6 +92,21 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setProfilePhotoPath(path: String) {
         context.dataStore.edit { it[Keys.PROFILE_PHOTO_PATH] = path }
+    }
+
+    suspend fun setUserProfilePhoto(accountKey: String, path: String) {
+        context.dataStore.edit { prefs ->
+            val current = runCatching {
+                org.json.JSONObject(prefs[Keys.USER_PROFILE_PHOTOS_JSON] ?: "{}")
+            }.getOrElse { org.json.JSONObject() }
+            if (path.isBlank()) {
+                current.remove(accountKey)
+            } else {
+                current.put(accountKey, path)
+            }
+            prefs[Keys.USER_PROFILE_PHOTOS_JSON] = current.toString()
+            prefs[Keys.PROFILE_PHOTO_PATH] = path
+        }
     }
 
     suspend fun setAppBackgroundPath(path: String) {

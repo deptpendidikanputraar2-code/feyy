@@ -52,7 +52,9 @@ data class ClassRecapItem(
     val rodi: Int = 0,
     val tam: Int = 0,
     val naqish: Int = 0,
-    val ghoib: Int = 0
+    val ghoib: Int = 0,
+    val bestGenderLabel: String = genderLabel,
+    val worstGenderLabel: String = genderLabel
 )
 
 data class AngkatanRankingItem(
@@ -62,7 +64,10 @@ data class AngkatanRankingItem(
     val totalPoints: Int,
     val successRate: Int,
     val bestClass: ClassRecapItem?,
-    val worstClass: ClassRecapItem?
+    val worstClass: ClassRecapItem?,
+    val genderLabel: String = "",
+    val bestGenderLabel: String = genderLabel,
+    val worstGenderLabel: String = genderLabel
 )
 
 data class RemidiEvaluationSummary(
@@ -245,6 +250,9 @@ object DashboardAnalyticsEngine {
         val overallWorstClass = rankedClasses.lastOrNull()
 
         // Group by angkatan
+        val studentsByAngkatan = baseForScope.groupBy {
+            CurriculumData.extractAngkatan(it.classId, it.type)
+        }
         val angkatanRankings = allClassRecaps
             .groupBy { it.angkatan }
             .entries
@@ -263,6 +271,24 @@ object DashboardAnalyticsEngine {
                 }
                 val avg = if (totalStu > 0) totalPts.toDouble() / totalStu else 0.0
                 val rate = if (totalStu > 0) ((passedCount * 100.0) / totalStu).toInt() else 0
+                val distinctClassGenders = clsList.map { it.genderLabel }.distinct()
+                val gradeGenderLabel = when {
+                    genderFilter == "Putra" -> "Putra"
+                    genderFilter == "Putri" -> "Putri"
+                    distinctClassGenders.size == 1 -> distinctClassGenders.first()
+                    distinctClassGenders.isEmpty() -> "-"
+                    else -> "Putra/Putri"
+                }
+                val (gradeBestGender, gradeWorstGender) = when (genderFilter) {
+                    "Putra" -> "Putra" to "Putra"
+                    "Putri" -> "Putri" to "Putri"
+                    else -> resolveBestWorstGenderLabels(
+                        students = studentsByAngkatan[angkatan].orEmpty(),
+                        phaseScores = effectiveScores,
+                        phaseChecks = effectiveChecks,
+                        isMuh = isMuh
+                    )
+                }
                 AngkatanRankingItem(
                     angkatan = angkatan,
                     totalStudents = totalStu,
@@ -270,7 +296,10 @@ object DashboardAnalyticsEngine {
                     totalPoints = totalPts,
                     successRate = rate,
                     bestClass = sortedInGrade.firstOrNull(),
-                    worstClass = sortedInGrade.lastOrNull()
+                    worstClass = sortedInGrade.lastOrNull(),
+                    genderLabel = gradeGenderLabel,
+                    bestGenderLabel = gradeBestGender,
+                    worstGenderLabel = gradeWorstGender
                 )
             }
 
@@ -453,8 +482,15 @@ object DashboardAnalyticsEngine {
         val genderLabel = when {
             genders.size == 1 -> genders.first()
             genders.isEmpty() -> "-"
-            else -> "Pa/Pi"
+            else -> "Putra/Putri"
         }
+
+        val (bestGenderLabel, worstGenderLabel) = resolveBestWorstGenderLabels(
+            students = students,
+            phaseScores = phaseScores,
+            phaseChecks = phaseChecks,
+            isMuh = isMuh
+        )
 
         return ClassRecapItem(
             classId = classId,
@@ -469,7 +505,61 @@ object DashboardAnalyticsEngine {
             rodi = r,
             tam = tam,
             naqish = naqish,
-            ghoib = ghoib
+            ghoib = ghoib,
+            bestGenderLabel = bestGenderLabel,
+            worstGenderLabel = worstGenderLabel
         )
+    }
+
+    private fun computeCohortSuccessRate(
+        students: List<StudentItem>,
+        phaseScores: Map<String, ExamScoreValue>,
+        phaseChecks: Map<String, Map<String, Boolean>>,
+        isMuh: Boolean
+    ): Int {
+        if (students.isEmpty()) return 0
+        var passed = 0
+        for (s in students) {
+            if (isMuh) {
+                if (isMuhafadzohPassed(phaseScores[s.id]?.bayan)) passed++
+            } else {
+                if (isTaftisyPassed(s, phaseChecks[s.id].orEmpty())) passed++
+            }
+        }
+        return ((passed * 100.0) / students.size).toInt()
+    }
+
+    private fun resolveBestWorstGenderLabels(
+        students: List<StudentItem>,
+        phaseScores: Map<String, ExamScoreValue>,
+        phaseChecks: Map<String, Map<String, Boolean>>,
+        isMuh: Boolean
+    ): Pair<String, String> {
+        val putra = students.filter { it.gender.equals("Putra", ignoreCase = true) }
+        val putri = students.filter { it.gender.equals("Putri", ignoreCase = true) }
+        return when {
+            putra.isNotEmpty() && putri.isEmpty() -> "Putra" to "Putra"
+            putri.isNotEmpty() && putra.isEmpty() -> "Putri" to "Putri"
+            putra.isEmpty() && putri.isEmpty() -> {
+                val fallback = students.map { it.gender }.distinct()
+                val label = if (fallback.size == 1) fallback.first() else "-"
+                label to label
+            }
+            else -> {
+                val putraRate = computeCohortSuccessRate(putra, phaseScores, phaseChecks, isMuh)
+                val putriRate = computeCohortSuccessRate(putri, phaseScores, phaseChecks, isMuh)
+                val best = when {
+                    putraRate > putriRate -> "Putra"
+                    putriRate > putraRate -> "Putri"
+                    else -> "Putra/Putri"
+                }
+                val worst = when {
+                    putraRate < putriRate -> "Putra"
+                    putriRate < putraRate -> "Putri"
+                    else -> "Putra/Putri"
+                }
+                best to worst
+            }
+        }
     }
 }

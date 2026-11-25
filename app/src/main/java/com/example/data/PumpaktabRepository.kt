@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import com.example.core.AppNotificationManager
+import com.example.core.FeedTimeFormatter
 import com.example.core.SecurityManager
 import com.example.data.local.AppDao
 import com.example.data.local.AppDatabase
@@ -145,7 +146,7 @@ class PumpaktabRepository(private val context: Context) {
 
             val remote = remoteRes.getOrThrow()
             val prevStudentsCount = dao.getAllStudentsOnce().size
-            val prevFeedIds = dao.getAllFeedPostsOnce().map { it.id }.toSet()
+            val existingFeedMap = dao.getAllFeedPostsOnce().associateBy { it.id }
             val prevExamMap = dao.getAllExamRecordsOnce().associateBy { it.key }
 
             // Upsert students
@@ -220,22 +221,29 @@ class PumpaktabRepository(private val context: Context) {
                 dao.upsertUserAccounts(updatedUsers)
             }
 
-            // Upsert feed posts
+            // Upsert feed posts (preserve existing timestamps and local photos)
             var newFeedCount = 0
             if (remote.feedPosts.isNotEmpty()) {
                 val baseTime = System.currentTimeMillis()
                 val entities = remote.feedPosts.mapIndexed { idx, p ->
-                    if (!prevFeedIds.contains(p.id)) newFeedCount++
+                    val existing = existingFeedMap[p.id]
+                    if (existing == null) newFeedCount++
+                    val resolvedCreatedAt = existing?.createdAt
+                        ?: FeedTimeFormatter.parseRemoteTimestamp(p.time)
+                        ?: (baseTime - (idx * 1000L))
+                    val resolvedTimeLabel = existing?.timeLabel?.takeIf {
+                        it.isNotBlank() && !it.equals("Baru saja", ignoreCase = true)
+                    } ?: p.time.takeIf { it.isNotBlank() } ?: FeedTimeFormatter.formatExact(resolvedCreatedAt)
                     FeedPostEntity(
                         id = p.id,
                         authorName = p.authorName,
                         authorRole = p.authorRole,
-                        timeLabel = p.time,
+                        timeLabel = resolvedTimeLabel,
                         text = p.text,
-                        imageUrl = p.imageUrl,
+                        imageUrl = p.imageUrl ?: existing?.imageUrl,
                         likesJson = p.likesJson,
                         commentsJson = p.commentsJson,
-                        createdAt = baseTime - (idx * 1000L)
+                        createdAt = resolvedCreatedAt
                     )
                 }
                 dao.upsertFeedPosts(entities)
@@ -384,6 +392,49 @@ class PumpaktabRepository(private val context: Context) {
         }
     }
 
+    suspend fun updateUserProfile(
+        session: ActiveUserSession,
+        newDisplayName: String,
+        newPhotoPath: String? = null,
+        resetPhoto: Boolean = false
+    ): Result<ActiveUserSession> {
+        val cleanName = newDisplayName.trim()
+        if (cleanName.length < 2) {
+            return Result.failure(IllegalArgumentException("Nama profil minimal 2 karakter."))
+        }
+        val existing = dao.getUserAccount(session.accountKey)
+        val updatedEntity = (existing ?: UserAccountEntity(
+            accountKey = session.accountKey,
+            displayName = cleanName,
+            role = session.role,
+            encryptedPassword = "",
+            biometricEnabled = session.biometricEnabled,
+            isRegisteredLocally = false
+        )).copy(
+            displayName = cleanName,
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.upsertUserAccount(updatedEntity)
+
+        if (resetPhoto) {
+            prefs.setUserProfilePhoto(session.accountKey, "")
+        } else if (newPhotoPath != null) {
+            prefs.setUserProfilePhoto(session.accountKey, newPhotoPath)
+        }
+
+        val updatedSession = session.copy(displayName = cleanName)
+        persistActiveSession(updatedSession)
+
+        val payload = JSONObject().apply {
+            put("accountKey", session.accountKey)
+            put("displayName", cleanName)
+            put("role", session.role)
+        }.toString()
+        enqueueOrSend("updateProfile", payload, "Pembaruan profil $cleanName")
+        notifyEvent("Profil Diperbarui", "$cleanName (${session.role})", "SYNC")
+        return Result.success(updatedSession)
+    }
+
     suspend fun saveMuhafadzohBulk(
         phase: String,
         students: List<StudentItem>,
@@ -489,23 +540,26 @@ class PumpaktabRepository(private val context: Context) {
     }
 
     suspend fun postFeed(authorName: String, authorRole: String, text: String, localImageUri: String?): String {
-        val id = "post_${System.currentTimeMillis()}"
+        val now = System.currentTimeMillis()
+        val exactTime = FeedTimeFormatter.formatExact(now)
+        val id = "post_$now"
         val entity = FeedPostEntity(
             id = id,
             authorName = authorName,
             authorRole = authorRole,
-            timeLabel = "Baru saja",
+            timeLabel = exactTime,
             text = text,
             imageUrl = localImageUri,
             likesJson = "[]",
-            commentsJson = "[]"
+            commentsJson = "[]",
+            createdAt = now
         )
         dao.upsertFeedPost(entity)
         val payload = JSONObject().apply {
             put("id", id)
             put("authorName", authorName)
             put("authorRole", authorRole)
-            put("time", "Baru saja")
+            put("time", exactTime)
             put("text", text)
             put("imageUrl", localImageUri ?: JSONObject.NULL)
             put("likes", JSONArray())

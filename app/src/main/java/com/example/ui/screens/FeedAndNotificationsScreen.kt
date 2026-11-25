@@ -50,8 +50,10 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,12 +66,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.core.FeedTimeFormatter
 import com.example.data.ActiveUserSession
 import com.example.data.local.AppNotificationEntity
 import com.example.data.local.FeedPostEntity
 import com.example.ui.components.PumpaktabCard
+import com.example.ui.components.UserAvatarBadge
 import com.example.ui.theme.LocalPumpaktabColors
+import kotlinx.coroutines.delay
 import org.json.JSONArray
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,6 +83,7 @@ import java.util.Locale
 @Composable
 fun FeedAndNotificationsScreen(
     session: ActiveUserSession,
+    currentUserPhotoPath: String = "",
     feedPosts: List<FeedPostEntity>,
     notifications: List<AppNotificationEntity>,
     unreadCount: Int,
@@ -106,6 +113,7 @@ fun FeedAndNotificationsScreen(
         if (selectedSubTab == 0) {
             FeedPostsTab(
                 session = session,
+                currentUserPhotoPath = currentUserPhotoPath,
                 feedPosts = feedPosts,
                 onPostFeed = onPostFeed,
                 onToggleLike = onToggleLike,
@@ -123,6 +131,7 @@ fun FeedAndNotificationsScreen(
 @Composable
 private fun FeedPostsTab(
     session: ActiveUserSession,
+    currentUserPhotoPath: String,
     feedPosts: List<FeedPostEntity>,
     onPostFeed: (String, String?) -> Unit,
     onToggleLike: (FeedPostEntity) -> Unit,
@@ -131,6 +140,14 @@ private fun FeedPostsTab(
     val context = LocalContext.current
     var postText by remember { mutableStateOf("") }
     var pickedPhotoUri by remember { mutableStateOf<String?>(null) }
+
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
 
     // Zero-permission Photo Picker per Google Play policy
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -225,7 +242,9 @@ private fun FeedPostsTab(
             items(feedPosts, key = { it.id }) { post ->
                 FeedPostCard(
                     post = post,
+                    nowMillis = nowMillis,
                     currentUserName = session.displayName,
+                    currentUserPhotoPath = currentUserPhotoPath,
                     onLike = { onToggleLike(post) },
                     onAddComment = { comment -> onAddComment(post, comment) },
                     onShare = {
@@ -242,7 +261,9 @@ private fun FeedPostsTab(
 @Composable
 private fun FeedPostCard(
     post: FeedPostEntity,
+    nowMillis: Long,
     currentUserName: String,
+    currentUserPhotoPath: String,
     onLike: () -> Unit,
     onAddComment: (String) -> Unit,
     onShare: () -> Unit
@@ -262,28 +283,26 @@ private fun FeedPostCard(
     val isLiked = likesList.contains(currentUserName)
     var showComments by remember { mutableStateOf(false) }
     var commentDraft by remember { mutableStateOf("") }
+    val realtimeLabel = FeedTimeFormatter.formatRelativeRealtime(post.createdAt, nowMillis, post.timeLabel)
+    val authorPhoto = if (post.authorName.equals(currentUserName, ignoreCase = true)) currentUserPhotoPath else ""
 
     PumpaktabCard {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(
-                    modifier = Modifier.size(38.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(post.authorName.firstOrNull()?.uppercase() ?: "U", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                UserAvatarBadge(name = post.authorName, photoPath = authorPhoto, size = 38.dp)
                 Column {
                     Text(post.authorName, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                     Text(post.authorRole, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
-            Text(post.timeLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(realtimeLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
         if (!post.imageUrl.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(10.dp))
+            val imageModel: Any = if (post.imageUrl.startsWith("/")) File(post.imageUrl) else post.imageUrl
             AsyncImage(
-                model = post.imageUrl,
+                model = imageModel,
                 contentDescription = post.text,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxWidth().height(185.dp).clip(RoundedCornerShape(14.dp))

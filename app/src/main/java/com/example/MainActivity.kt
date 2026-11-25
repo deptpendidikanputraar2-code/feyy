@@ -7,9 +7,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,14 +33,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TableView
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,11 +52,14 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,12 +69,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -110,6 +124,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
     val pendingSyncList by viewModel.pendingSyncList.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
+    val currentUserPhotoPath by viewModel.currentUserPhotoPath.collectAsStateWithLifecycle()
     val authError by viewModel.authError.collectAsStateWithLifecycle()
     val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
     val students by viewModel.students.collectAsStateWithLifecycle()
@@ -201,6 +216,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
             }
 
             val semantic = LocalPumpaktabColors.current
+            var showEditProfileDialog by remember { mutableStateOf(false) }
 
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val useNavRail = maxWidth >= 700.dp
@@ -222,16 +238,40 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
                                     PumpaktabLogoBadge(size = 40.dp, customLogoPath = prefsState.appLogoPath)
-                                    UserAvatarBadge(name = session.displayName, photoPath = prefsState.profilePhotoPath, size = 34.dp)
-                                    Column {
-                                        Text("PUMPAKTAB", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
-                                        Text(
-                                            "${session.displayName} • ${session.role}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { showEditProfileDialog = true }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                            .testTag("topbar_edit_profile")
+                                    ) {
+                                        UserAvatarBadge(name = session.displayName, photoPath = currentUserPhotoPath, size = 34.dp)
+                                        Column {
+                                            Text("PUMPAKTAB", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(
+                                                    text = "${session.displayName} • ${session.role}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Icon(
+                                                    Icons.Default.Edit,
+                                                    contentDescription = "Ubah Profil",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -357,6 +397,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                 )
                                 "feed" -> FeedAndNotificationsScreen(
                                     session = session,
+                                    currentUserPhotoPath = currentUserPhotoPath,
                                     feedPosts = feedPosts,
                                     notifications = notifications,
                                     unreadCount = unreadCount,
@@ -367,6 +408,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                 )
                                 "set" -> SettingsScreen(
                                     session = session,
+                                    currentUserPhotoPath = currentUserPhotoPath,
                                     prefs = prefsState,
                                     currentTheme = themePreset,
                                     isOnline = isOnline,
@@ -375,6 +417,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                     menuAccess = menuAccess,
                                     isKeystoreBacked = viewModel.isKeystoreEncryptionActive(),
                                     onSelectTheme = viewModel::selectTheme,
+                                    onUpdateProfileName = viewModel::updateProfileName,
                                     onUpdateVisualAsset = viewModel::updateCustomVisual,
                                     onResetVisualAsset = viewModel::resetCustomVisual,
                                     onToggleBiometric = viewModel::toggleBiometric,
@@ -387,6 +430,115 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                         }
                         }
                     }
+                }
+
+                if (showEditProfileDialog) {
+                    EditProfileDialog(
+                        displayName = session.displayName,
+                        role = session.role,
+                        photoPath = currentUserPhotoPath,
+                        onPickPhoto = { uri -> viewModel.updateCustomVisual("profilePhoto", uri) },
+                        onResetPhoto = { viewModel.resetCustomVisual("profilePhoto") },
+                        onSaveName = { newName ->
+                            viewModel.updateProfileName(newName)
+                            showEditProfileDialog = false
+                        },
+                        onDismiss = { showEditProfileDialog = false }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditProfileDialog(
+    displayName: String,
+    role: String,
+    photoPath: String,
+    onPickPhoto: (android.net.Uri) -> Unit,
+    onResetPhoto: () -> Unit,
+    onSaveName: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var nameDraft by remember(displayName) { mutableStateOf(displayName) }
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickPhoto(uri)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 8.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Profil Pengguna", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text("Role: $role", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Tutup")
+                    }
+                }
+
+                UserAvatarBadge(name = nameDraft.ifBlank { displayName }, photoPath = photoPath, size = 76.dp)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("dialog_pick_profile_photo")
+                    ) {
+                        Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Ubah Foto")
+                    }
+                    if (photoPath.isNotBlank()) {
+                        TextButton(onClick = onResetPhoto) {
+                            Text("Reset Foto", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = nameDraft,
+                    onValueChange = { nameDraft = it },
+                    label = { Text("Nama Profil") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("dialog_profile_name_input"),
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Button(
+                    onClick = { onSaveName(nameDraft) },
+                    enabled = nameDraft.trim().length >= 2,
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("dialog_save_profile"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("Simpan Perubahan Profil", fontWeight = FontWeight.Bold)
                 }
             }
         }

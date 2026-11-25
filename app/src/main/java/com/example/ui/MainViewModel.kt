@@ -142,6 +142,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeSession = MutableStateFlow<ActiveUserSession?>(null)
     val activeSession: StateFlow<ActiveUserSession?> = _activeSession.asStateFlow()
 
+    val currentUserPhotoPath: StateFlow<String> = combine(activeSession, prefsState) { session, prefs ->
+        resolvePhotoPath(session?.accountKey, prefs)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
 
@@ -253,11 +257,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateProfileName(newName: String) {
+        val session = _activeSession.value ?: return
+        viewModelScope.launch {
+            val res = repo.updateUserProfile(session = session, newDisplayName = newName)
+            res.onSuccess { updated ->
+                _activeSession.value = updated
+                _uiMessage.emit("Nama profil berhasil diubah menjadi ${updated.displayName}!")
+            }.onFailure { err ->
+                _uiMessage.emit(err.message ?: "Gagal memperbarui nama profil.")
+            }
+        }
+    }
+
     fun updateCustomVisual(kind: String, uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val maxDim = if (kind == "appBackground") 1600 else 720
-                val path = VisualAssetManager.savePickedImage(appContext, uri, kind, maxDim)
+                val session = _activeSession.value
+                val safeKey = (session?.accountKey ?: "default").replace(Regex("[^A-Za-z0-9_]"), "_")
+                val baseName = if (kind == "profilePhoto") "profilePhoto_$safeKey" else kind
+                val path = VisualAssetManager.savePickedImage(appContext, uri, baseName, maxDim)
                 when (kind) {
                     "appLogo" -> {
                         repo.prefs.setAppLogoPath(path)
@@ -268,7 +288,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiMessage.emit("Logo Blangko / Kertas Ujian berhasil diperbarui!")
                     }
                     "profilePhoto" -> {
-                        repo.prefs.setProfilePhotoPath(path)
+                        if (session != null) {
+                            repo.prefs.setUserProfilePhoto(session.accountKey, path)
+                        } else {
+                            repo.prefs.setProfilePhotoPath(path)
+                        }
                         _uiMessage.emit("Foto Profil berhasil diperbarui!")
                     }
                     "appBackground" -> {
@@ -296,8 +320,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiMessage.emit("Logo Blangko dikembalikan ke default.")
                 }
                 "profilePhoto" -> {
-                    VisualAssetManager.deleteAsset(prefsState.value.profilePhotoPath)
-                    repo.prefs.setProfilePhotoPath("")
+                    val session = _activeSession.value
+                    val currentPath = currentUserPhotoPath.value
+                    VisualAssetManager.deleteAsset(currentPath)
+                    if (session != null) {
+                        repo.prefs.setUserProfilePhoto(session.accountKey, "")
+                    } else {
+                        repo.prefs.setProfilePhotoPath("")
+                    }
                     _uiMessage.emit("Foto Profil dikembalikan ke default.")
                 }
                 "appBackground" -> {
@@ -351,8 +381,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun postFeed(text: String, imageUri: String?) {
         val session = _activeSession.value ?: return
-        viewModelScope.launch {
-            val msg = repo.postFeed(session.displayName, session.role, text, imageUri)
+        viewModelScope.launch(Dispatchers.IO) {
+            val persistedImage = if (!imageUri.isNullOrBlank()) {
+                runCatching {
+                    val parsed = Uri.parse(imageUri)
+                    if (parsed.scheme == "content" || parsed.scheme == "file") {
+                        VisualAssetManager.savePickedImage(
+                            appContext,
+                            parsed,
+                            "feed_${System.currentTimeMillis()}",
+                            1280
+                        )
+                    } else {
+                        imageUri
+                    }
+                }.getOrDefault(imageUri)
+            } else {
+                null
+            }
+            val msg = repo.postFeed(session.displayName, session.role, text, persistedImage)
             _uiMessage.emit(msg)
         }
     }
@@ -643,5 +690,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (result.isEmpty()) CurriculumData.DEFAULT_MENU_ACCESS else result
         }.getOrDefault(CurriculumData.DEFAULT_MENU_ACCESS)
+    }
+
+    private fun resolvePhotoPath(accountKey: String?, prefs: UserPrefsState): String {
+        if (!accountKey.isNullOrBlank()) {
+            val mapPath = runCatching {
+                JSONObject(prefs.userProfilePhotosJson).optString(accountKey, "")
+            }.getOrDefault("")
+            if (mapPath.isNotBlank() && File(mapPath).exists()) {
+                return mapPath
+            }
+        }
+        return prefs.profilePhotoPath.takeIf { it.isNotBlank() && File(it).exists() } ?: ""
     }
 }

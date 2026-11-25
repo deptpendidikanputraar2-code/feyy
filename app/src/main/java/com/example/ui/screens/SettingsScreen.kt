@@ -92,6 +92,7 @@ import java.util.Locale
 @Composable
 fun SettingsScreen(
     session: ActiveUserSession,
+    currentUserPhotoPath: String = "",
     prefs: UserPrefsState,
     currentTheme: AppThemePreset,
     isOnline: Boolean,
@@ -100,6 +101,7 @@ fun SettingsScreen(
     menuAccess: Map<String, List<String>>,
     isKeystoreBacked: Boolean,
     onSelectTheme: (AppThemePreset) -> Unit,
+    onUpdateProfileName: (String) -> Unit,
     onUpdateVisualAsset: (kind: String, uri: Uri) -> Unit,
     onResetVisualAsset: (kind: String) -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
@@ -113,6 +115,7 @@ fun SettingsScreen(
     val semantic = LocalPumpaktabColors.current
     val isAdmin = session.role == "Admin"
 
+    var profileNameDraft by remember(session.displayName) { mutableStateOf(session.displayName) }
     var loadingTextDraft by remember(prefs.loadingText) { mutableStateOf(prefs.loadingText) }
     var targetRole by remember { mutableStateOf(CurriculumData.ROLES.first()) }
     var newPwd by remember { mutableStateOf("") }
@@ -182,10 +185,47 @@ fun SettingsScreen(
                         onReset = { onResetVisualAsset("blangkoLogo") }
                     )
 
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Nama Profil User (${session.role})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = profileNameDraft,
+                                    onValueChange = { profileNameDraft = it },
+                                    label = { Text("Nama Tampilan") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f).testTag("settings_profile_name_input"),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                Button(
+                                    onClick = { onUpdateProfileName(profileNameDraft) },
+                                    enabled = profileNameDraft.trim().length >= 2 && profileNameDraft.trim() != session.displayName,
+                                    modifier = Modifier.height(48.dp).testTag("settings_save_profile_name"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Simpan")
+                                }
+                            }
+                        }
+                    }
+
                     VisualCustomizationRow(
                         title = "Foto Profil User",
                         subtitle = "Ubah foto avatar profil aktif (${session.displayName})",
-                        currentPath = prefs.profilePhotoPath,
+                        currentPath = currentUserPhotoPath,
                         fallbackIcon = Icons.Default.Person,
                         showDefaultLogoFallback = false,
                         testTag = "settings_pick_profile_photo",
