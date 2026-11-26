@@ -933,6 +933,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun exportOfficerQrCardsPdf(assignments: List<ExaminerAssignment>, onReady: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val file = PdfService.generateOfficerQrCardsPdf(
+                    context = appContext,
+                    assignments = assignments,
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                )
+                launch(Dispatchers.Main) { onReady(file) }
+                _uiMessage.emit("PDF Kartu QR Petugas siap (${assignments.size} kartu)")
+            }.onFailure {
+                _uiMessage.emit("Gagal membuat PDF Kartu QR: ${it.message}")
+            }
+        }
+    }
+
     fun isKeystoreEncryptionActive(): Boolean = SecurityManager.isKeystoreBacked()
 
     private fun parseChecksJson(json: String): Map<String, Boolean> {

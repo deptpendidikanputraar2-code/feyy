@@ -38,6 +38,8 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.HowToReg
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
@@ -82,7 +84,9 @@ import com.example.domain.OfficerAttendanceRecap
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
 import com.example.ui.components.InAppPdfViewerDialog
+import com.example.ui.components.OfficerQrCardDialog
 import com.example.ui.components.PumpaktabCard
+import com.example.ui.components.QrAttendanceScannerDialog
 import com.example.ui.theme.LocalPumpaktabColors
 import java.io.File
 import java.text.SimpleDateFormat
@@ -114,7 +118,8 @@ fun OperasionalScreen(
     onUploadJuknisPdf: (Uri, String, String, String, String, String) -> Unit,
     onDeleteJuknisDocument: (JuknisDocument) -> Unit,
     onOpenOrDownloadJuknis: (JuknisDocument, (File) -> Unit) -> Unit,
-    onExportAttendanceRecapPdf: (String, String, (File) -> Unit) -> Unit
+    onExportAttendanceRecapPdf: (String, String, (File) -> Unit) -> Unit,
+    onExportOfficerQrCardsPdf: (List<ExaminerAssignment>, (File) -> Unit) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var selectedSubTab by remember { mutableIntStateOf(initialSubTab.coerceIn(0, 4)) }
@@ -174,7 +179,12 @@ fun OperasionalScreen(
                 assignments = examinerAssignments,
                 canManage = canManageMaster,
                 onSaveAssignment = onSaveAssignment,
-                onDeleteAssignment = onDeleteAssignment
+                onDeleteAssignment = onDeleteAssignment,
+                onExportQrCardsPdf = { list ->
+                    onExportOfficerQrCardsPdf(list) { file ->
+                        viewerPayload = Triple("Kartu QR Petugas PUMPAKTAB", file, file.name)
+                    }
+                }
             )
             2 -> AbsensiTabContent(
                 assignments = examinerAssignments,
@@ -185,6 +195,11 @@ fun OperasionalScreen(
                 onExportRecapPdf = { phaseFilter, roleFilter ->
                     onExportAttendanceRecapPdf(phaseFilter, roleFilter) { file ->
                         viewerPayload = Triple("Rekap Kehadiran Petugas", file, file.name)
+                    }
+                },
+                onExportQrCardsPdf = { list ->
+                    onExportOfficerQrCardsPdf(list) { file ->
+                        viewerPayload = Triple("Kartu QR Petugas PUMPAKTAB", file, file.name)
                     }
                 }
             )
@@ -429,7 +444,8 @@ private fun PetugasTabContent(
     assignments: List<ExaminerAssignment>,
     canManage: Boolean,
     onSaveAssignment: (ExaminerAssignment) -> Unit,
-    onDeleteAssignment: (String) -> Unit
+    onDeleteAssignment: (String) -> Unit,
+    onExportQrCardsPdf: (List<ExaminerAssignment>) -> Unit
 ) {
     val context = LocalContext.current
     val semantic = LocalPumpaktabColors.current
@@ -438,6 +454,7 @@ private fun PetugasTabContent(
     var search by remember { mutableStateOf("") }
     var addingNew by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<ExaminerAssignment?>(null) }
+    var qrPreviewTarget by remember { mutableStateOf<ExaminerAssignment?>(null) }
 
     val filtered = remember(assignments, phaseFilter, roleFilter, search) {
         assignments.filter { a ->
@@ -505,13 +522,23 @@ private fun PetugasTabContent(
                     if (canManage) {
                         Button(
                             onClick = { addingNew = true },
-                            modifier = Modifier.weight(1.3f).height(46.dp).testTag("petugas_add_btn"),
+                            modifier = Modifier.weight(1.2f).height(46.dp).testTag("petugas_add_btn"),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Tambah Petugas")
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Tambah", maxLines = 1)
                         }
+                    }
+                    OutlinedButton(
+                        onClick = { onExportQrCardsPdf(filtered) },
+                        enabled = filtered.isNotEmpty(),
+                        modifier = Modifier.weight(1.1f).height(46.dp).testTag("petugas_export_qr_pdf"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Kartu QR", maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
@@ -534,7 +561,7 @@ private fun PetugasTabContent(
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Salin WA")
+                        Text("Salin WA", maxLines = 1)
                     }
                 }
             }
@@ -583,8 +610,11 @@ private fun PetugasTabContent(
                                     )
                                 }
                             }
-                            if (canManage) {
-                                Row {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { qrPreviewTarget = a }) {
+                                    Icon(Icons.Default.QrCode2, contentDescription = "Lihat Kartu QR", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                }
+                                if (canManage) {
                                     IconButton(onClick = { editingItem = a }) {
                                         Icon(Icons.Default.Edit, contentDescription = "Ubah Petugas", modifier = Modifier.size(18.dp))
                                     }
@@ -631,6 +661,14 @@ private fun PetugasTabContent(
             }
         )
     }
+
+    val qrTarget = qrPreviewTarget
+    if (qrTarget != null) {
+        OfficerQrCardDialog(
+            assignment = qrTarget,
+            onDismiss = { qrPreviewTarget = null }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -641,7 +679,8 @@ private fun AbsensiTabContent(
     canRecord: Boolean,
     onRecordAttendance: (ExaminerAssignment, String, String, String, String) -> Unit,
     onMarkAllPresent: (List<ExaminerAssignment>, String) -> Unit,
-    onExportRecapPdf: (String, String) -> Unit
+    onExportRecapPdf: (String, String) -> Unit,
+    onExportQrCardsPdf: (List<ExaminerAssignment>) -> Unit
 ) {
     val context = LocalContext.current
     val semantic = LocalPumpaktabColors.current
@@ -651,6 +690,8 @@ private fun AbsensiTabContent(
     var phaseFilter by remember { mutableStateOf("Semua") }
     var roleFilter by remember { mutableStateOf("Semua") }
     var badalPromptTarget by remember { mutableStateOf<Pair<ExaminerAssignment, OfficerAttendanceRecord?>?>(null) }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var qrPreviewTarget by remember { mutableStateOf<ExaminerAssignment?>(null) }
 
     val filteredAssignments = remember(assignments, phaseFilter, roleFilter) {
         assignments.filter { a ->
@@ -730,15 +771,48 @@ private fun AbsensiTabContent(
                     )
                     if (canRecord && filteredAssignments.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = { showQrScanner = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                modifier = Modifier.weight(1.25f).height(48.dp).testTag("absensi_scan_qr_btn"),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Scan QR Hadir", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { onExportQrCardsPdf(filteredAssignments) },
+                                modifier = Modifier.weight(0.95f).height(48.dp).testTag("absensi_export_qr_pdf"),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Kartu QR", maxLines = 1)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                         Button(
                             onClick = { onMarkAllPresent(filteredAssignments, sessionDate) },
                             colors = ButtonDefaults.buttonColors(containerColor = semantic.success),
-                            modifier = Modifier.fillMaxWidth().height(46.dp).testTag("absensi_mark_all_hadir"),
+                            modifier = Modifier.fillMaxWidth().height(44.dp).testTag("absensi_mark_all_hadir"),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Tandai Semua Hadir (${filteredAssignments.size})")
+                        }
+                    } else if (filteredAssignments.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { onExportQrCardsPdf(filteredAssignments) },
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Cetak / Lihat Kartu QR Petugas")
                         }
                     }
                 } else {
@@ -814,23 +888,42 @@ private fun AbsensiTabContent(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                val curStatus = existingRec?.status ?: "Belum"
-                                val stColor = when (curStatus) {
-                                    "Hadir" -> semantic.success
-                                    "Izin", "Sakit" -> semantic.info
-                                    "Badal" -> semantic.warning
-                                    "Alpha" -> semantic.danger
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    IconButton(onClick = { qrPreviewTarget = a }) {
+                                        Icon(
+                                            Icons.Default.QrCode2,
+                                            contentDescription = "Lihat QR ${a.officerName}",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    val curStatus = existingRec?.status ?: "Belum"
+                                    val stColor = when (curStatus) {
+                                        "Hadir" -> semantic.success
+                                        "Izin", "Sakit" -> semantic.info
+                                        "Badal" -> semantic.warning
+                                        "Alpha" -> semantic.danger
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                    Surface(color = stColor.copy(alpha = 0.16f), shape = RoundedCornerShape(8.dp)) {
+                                        Text(
+                                            curStatus,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = stColor,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
-                                Surface(color = stColor.copy(alpha = 0.16f), shape = RoundedCornerShape(8.dp)) {
-                                    Text(
-                                        curStatus,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = stColor,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                            }
+
+                            if (existingRec?.notes?.contains("Scan QR", ignoreCase = true) == true) {
+                                Text(
+                                    "Tercatat via ${existingRec.notes}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semantic.success,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
 
                             if (!existingRec?.substituteName.isNullOrBlank()) {
@@ -943,6 +1036,28 @@ private fun AbsensiTabContent(
                 onRecordAttendance(badalTarget.first, sessionDate, "Badal", subName, note)
                 badalPromptTarget = null
             }
+        )
+    }
+
+    if (showQrScanner) {
+        QrAttendanceScannerDialog(
+            sessionDate = sessionDate,
+            assignments = assignments,
+            existingRecords = records,
+            activePhaseFilter = phaseFilter,
+            activeRoleFilter = roleFilter,
+            onAttendanceScanned = { assignment, qrNote ->
+                onRecordAttendance(assignment, sessionDate, "Hadir", "", qrNote)
+            },
+            onDismiss = { showQrScanner = false }
+        )
+    }
+
+    val previewTarget = qrPreviewTarget
+    if (previewTarget != null) {
+        OfficerQrCardDialog(
+            assignment = previewTarget,
+            onDismiss = { qrPreviewTarget = null }
         )
     }
 }

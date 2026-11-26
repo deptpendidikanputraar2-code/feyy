@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.core.FeedTimeFormatter
+import com.example.core.QrAttendanceManager
+import com.example.core.QrResolveResult
 import com.example.core.SecurityManager
 import com.example.domain.CurriculumData
 import com.example.domain.DashboardAnalyticsEngine
@@ -326,5 +328,48 @@ class DashboardAnalyticsTest {
         val bilal = recaps.first { it.officerName == "Ustadz Bilal" }
         assertEquals(1, bilal.servedAsBadalCount)
         assertTrue(bilal.dutyRoles.contains("Badal"))
+    }
+
+    @Test
+    fun `qr attendance encodes and resolves assignment reliably including name and id fallbacks`() {
+        val amir = ExaminerAssignment(
+            id = "ptg_amir_1a",
+            officerName = "Ustadz Amir",
+            dutyRole = "Penyimak",
+            phase = "utama",
+            examType = "Muhafadzoh",
+            classOrRegu = "Kelas 1A / Regu 1",
+            gender = "Putra",
+            dayName = "Senin",
+            dateText = "26 Nov 2026",
+            timeRange = "08:00 - 10:00",
+            location = "Aula 1"
+        )
+        val hasan = ExaminerAssignment(
+            id = "ptg_hasan_2a",
+            officerName = "Ustadz Hasan",
+            dutyRole = "Korektor",
+            phase = "pra",
+            examType = "Taftisy",
+            classOrRegu = "Kelas 2A",
+            gender = "Putra",
+            dayName = "Selasa",
+            dateText = "27 Nov 2026",
+            timeRange = "08:00 - 10:00",
+            location = "Ruang 2"
+        )
+        val list = listOf(amir, hasan)
+
+        val qrPayload = QrAttendanceManager.encodeAssignmentQr(amir)
+        val resOfficial = QrAttendanceManager.resolveScannedQr(qrPayload, list)
+        assertTrue(resOfficial is QrResolveResult.Matched)
+        assertEquals("ptg_amir_1a", (resOfficial as QrResolveResult.Matched).assignment.id)
+
+        val resByName = QrAttendanceManager.resolveScannedQr("Ustadz Hasan", list)
+        assertTrue(resByName is QrResolveResult.Matched)
+        assertEquals("ptg_hasan_2a", (resByName as QrResolveResult.Matched).assignment.id)
+
+        val resNotFound = QrAttendanceManager.resolveScannedQr("QR_TIDAK_DIKENAL", list)
+        assertTrue(resNotFound is QrResolveResult.NotFound)
     }
 }

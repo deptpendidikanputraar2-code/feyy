@@ -445,7 +445,8 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                     onUploadJuknisPdf = viewModel::uploadJuknisPdf,
                                     onDeleteJuknisDocument = viewModel::deleteJuknisDocument,
                                     onOpenOrDownloadJuknis = viewModel::openOrDownloadJuknis,
-                                    onExportAttendanceRecapPdf = viewModel::exportAttendanceRecapPdf
+                                    onExportAttendanceRecapPdf = viewModel::exportAttendanceRecapPdf,
+                                    onExportOfficerQrCardsPdf = viewModel::exportOfficerQrCardsPdf
                                 )
                                 "surat" -> CorrespondenceScreen(
                                     templates = letterTemplates,

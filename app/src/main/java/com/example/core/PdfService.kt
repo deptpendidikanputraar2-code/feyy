@@ -23,6 +23,7 @@ import android.util.Base64
 import androidx.core.content.FileProvider
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScoreValue
+import com.example.domain.ExaminerAssignment
 import com.example.domain.OfficerAttendanceRecap
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.StudentItem
@@ -724,6 +725,132 @@ object PdfService {
         kopLogo?.recycle()
 
         val outFile = File(getExportsDir(context), "Rekap_Kehadiran_Petugas_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(outFile).use { doc.writeTo(it) }
+        doc.close()
+        return outFile
+    }
+
+    fun generateOfficerQrCardsPdf(
+        context: Context,
+        assignments: List<ExaminerAssignment>,
+        blangkoLogoPath: String? = null
+    ): File {
+        val doc = PdfDocument()
+        val pageWidth = 595
+        val pageHeight = 842
+        val cardsPerPage = 6
+        val chunks = assignments.chunked(cardsPerPage).ifEmpty { listOf(emptyList()) }
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 13f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.DKGRAY
+            textSize = 8.5f
+            textAlign = Paint.Align.CENTER
+        }
+        val cardBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#94A3B8")
+            style = Paint.Style.STROKE
+            strokeWidth = 1f
+        }
+        val cardHeaderBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            style = Paint.Style.FILL
+        }
+        val cardHeaderText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 9.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 11f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#334155")
+            textSize = 8.5f
+            textAlign = Paint.Align.CENTER
+        }
+        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+
+        chunks.forEachIndexed { pageIdx, pageCards ->
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIdx + 1).create())
+            val canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+
+            if (kopLogo != null) {
+                canvas.drawBitmap(kopLogo, null, RectF(28f, 16f, 54f, 42f), null)
+            }
+            canvas.drawText("KARTU QR ABSENSI PETUGAS PUMPAKTAB", pageWidth / 2f, 30f, titlePaint)
+            canvas.drawText(
+                "Potong kartu & scan pada menu Absensi untuk otomatis tercatat HADIR • Hal ${pageIdx + 1}/${chunks.size}",
+                pageWidth / 2f,
+                44f,
+                subPaint
+            )
+
+            val cols = 2
+            val marginX = 28f
+            val gapX = 16f
+            val cardW = (pageWidth - marginX * 2f - gapX) / cols
+            val cardH = 236f
+            val startY = 58f
+            val gapY = 14f
+
+            pageCards.forEachIndexed { idx, asg ->
+                val row = idx / cols
+                val col = idx % cols
+                val left = marginX + col * (cardW + gapX)
+                val top = startY + row * (cardH + gapY)
+                val right = left + cardW
+                val bottom = top + cardH
+                val cx = (left + right) / 2f
+
+                canvas.drawRoundRect(RectF(left, top, right, bottom), 12f, 12f, cardBorder)
+                canvas.drawRoundRect(RectF(left, top, right, top + 28f), 12f, 12f, cardHeaderBg)
+                canvas.drawRect(left, top + 18f, right, top + 28f, cardHeaderBg)
+                canvas.drawText(
+                    "${asg.dutyRole.uppercase()} • FASE ${asg.phase.uppercase()}",
+                    cx,
+                    top + 18f,
+                    cardHeaderText
+                )
+
+                val qrBmp = QrAttendanceManager.generateQrBitmap(
+                    QrAttendanceManager.encodeAssignmentQr(asg),
+                    240
+                )
+                val qrSize = 122f
+                val qrLeft = cx - qrSize / 2f
+                val qrTop = top + 36f
+                canvas.drawBitmap(qrBmp, null, RectF(qrLeft, qrTop, qrLeft + qrSize, qrTop + qrSize), null)
+                qrBmp.recycle()
+
+                canvas.drawText(asg.officerName.take(26), cx, qrTop + qrSize + 18f, namePaint)
+                canvas.drawText("${asg.classOrRegu} (${asg.gender}) • ${asg.examType}", cx, qrTop + qrSize + 32f, metaPaint)
+                canvas.drawText(
+                    "${asg.dayName}${if (asg.dateText.isNotBlank()) " ${asg.dateText}" else ""} • ${asg.timeRange}".take(40),
+                    cx,
+                    qrTop + qrSize + 45f,
+                    metaPaint
+                )
+                if (asg.location.isNotBlank()) {
+                    canvas.drawText("Tempat: ${asg.location.take(32)}", cx, qrTop + qrSize + 58f, metaPaint)
+                }
+            }
+
+            doc.finishPage(page)
+        }
+        kopLogo?.recycle()
+
+        val outFile = File(getExportsDir(context), "Kartu_QR_Petugas_${System.currentTimeMillis()}.pdf")
         FileOutputStream(outFile).use { doc.writeTo(it) }
         doc.close()
         return outFile
