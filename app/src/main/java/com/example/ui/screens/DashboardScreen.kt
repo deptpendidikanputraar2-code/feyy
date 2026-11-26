@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.AngkatanRankingItem
 import com.example.domain.ClassRecapItem
+import com.example.domain.CurriculumData
 import com.example.domain.DashboardAnalyticsEngine
 import com.example.domain.ExamKind
 import com.example.domain.ExamScoreValue
@@ -84,7 +85,8 @@ import java.util.Locale
 fun DashboardScreen(
     students: List<StudentItem>,
     scoresMap: Map<String, Map<String, ExamScoreValue>>,
-    checksMap: Map<String, Map<String, Map<String, Boolean>>>
+    checksMap: Map<String, Map<String, Map<String, Boolean>>>,
+    taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
 ) {
     val context = LocalContext.current
     val semantic = LocalPumpaktabColors.current
@@ -105,7 +107,7 @@ fun DashboardScreen(
         listOf("Semua Kelas") + gFiltered.map { it.classId }.distinct().sorted()
     }
 
-    val analytics = remember(students, scoresMap, checksMap, selectedExam, selectedRemidiFilter, selectedGender, selectedClass) {
+    val analytics = remember(students, scoresMap, checksMap, selectedExam, selectedRemidiFilter, selectedGender, selectedClass, taftisyCurriculum) {
         DashboardAnalyticsEngine.compute(
             students = students,
             scoresMap = scoresMap,
@@ -113,7 +115,8 @@ fun DashboardScreen(
             examKind = selectedExam,
             genderFilter = selectedGender,
             classFilter = if (availableClasses.contains(selectedClass)) selectedClass else "Semua Kelas",
-            remidiFilter = selectedRemidiFilter
+            remidiFilter = selectedRemidiFilter,
+            taftisyCurriculum = taftisyCurriculum
         )
     }
 

@@ -26,7 +26,13 @@ data class UserPrefsState(
     val blangkoLogoPath: String = "",
     val profilePhotoPath: String = "",
     val userProfilePhotosJson: String = "{}",
-    val appBackgroundPath: String = ""
+    val appBackgroundPath: String = "",
+    val customMuhafadzohLimitsJson: String = "",
+    val customTaftisyCurriculumJson: String = "",
+    val examSchedulesJson: String = "[]",
+    val examinerAssignmentsJson: String = "[]",
+    val officerAttendanceJson: String = "[]",
+    val juknisDocumentsJson: String = "[]"
 )
 
 class SettingsPreferences(private val context: Context) {
@@ -43,6 +49,12 @@ class SettingsPreferences(private val context: Context) {
         val PROFILE_PHOTO_PATH = stringPreferencesKey("profile_photo_path")
         val USER_PROFILE_PHOTOS_JSON = stringPreferencesKey("user_profile_photos_json")
         val APP_BACKGROUND_PATH = stringPreferencesKey("app_background_path")
+        val CUSTOM_MUHAFADZOH_LIMITS_JSON = stringPreferencesKey("custom_muhafadzoh_limits_json")
+        val CUSTOM_TAFTISY_CURRICULUM_JSON = stringPreferencesKey("custom_taftisy_curriculum_json")
+        val EXAM_SCHEDULES_JSON = stringPreferencesKey("exam_schedules_json")
+        val EXAMINER_ASSIGNMENTS_JSON = stringPreferencesKey("examiner_assignments_json")
+        val OFFICER_ATTENDANCE_JSON = stringPreferencesKey("officer_attendance_json")
+        val JUKNIS_DOCUMENTS_JSON = stringPreferencesKey("juknis_documents_json")
     }
 
     val prefsFlow: Flow<UserPrefsState> = context.dataStore.data.map { prefs ->
@@ -58,7 +70,13 @@ class SettingsPreferences(private val context: Context) {
             blangkoLogoPath = prefs[Keys.BLANGKO_LOGO_PATH] ?: "",
             profilePhotoPath = prefs[Keys.PROFILE_PHOTO_PATH] ?: "",
             userProfilePhotosJson = prefs[Keys.USER_PROFILE_PHOTOS_JSON] ?: "{}",
-            appBackgroundPath = prefs[Keys.APP_BACKGROUND_PATH] ?: ""
+            appBackgroundPath = prefs[Keys.APP_BACKGROUND_PATH] ?: "",
+            customMuhafadzohLimitsJson = prefs[Keys.CUSTOM_MUHAFADZOH_LIMITS_JSON] ?: "",
+            customTaftisyCurriculumJson = prefs[Keys.CUSTOM_TAFTISY_CURRICULUM_JSON] ?: "",
+            examSchedulesJson = prefs[Keys.EXAM_SCHEDULES_JSON] ?: "[]",
+            examinerAssignmentsJson = prefs[Keys.EXAMINER_ASSIGNMENTS_JSON] ?: "[]",
+            officerAttendanceJson = prefs[Keys.OFFICER_ATTENDANCE_JSON] ?: "[]",
+            juknisDocumentsJson = prefs[Keys.JUKNIS_DOCUMENTS_JSON] ?: "[]"
         )
     }
 
@@ -109,6 +127,29 @@ class SettingsPreferences(private val context: Context) {
         }
     }
 
+    suspend fun mergeRemoteUserPhotos(remotePhotos: Map<String, Pair<String, Boolean>>) {
+        if (remotePhotos.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val current = runCatching {
+                org.json.JSONObject(prefs[Keys.USER_PROFILE_PHOTOS_JSON] ?: "{}")
+            }.getOrElse { org.json.JSONObject() }
+            remotePhotos.forEach { (key, info) ->
+                val (remoteUrl, isNewerRemote) = info
+                val existingPath = current.optString(key, "")
+                val hasValidLocalFile = existingPath.startsWith("/") && java.io.File(existingPath).exists()
+                when {
+                    remoteUrl.isNotBlank() && (!hasValidLocalFile || isNewerRemote) -> {
+                        current.put(key, remoteUrl)
+                    }
+                    remoteUrl.isBlank() && isNewerRemote -> {
+                        current.remove(key)
+                    }
+                }
+            }
+            prefs[Keys.USER_PROFILE_PHOTOS_JSON] = current.toString()
+        }
+    }
+
     suspend fun setAppBackgroundPath(path: String) {
         context.dataStore.edit { it[Keys.APP_BACKGROUND_PATH] = path }
     }
@@ -124,5 +165,29 @@ class SettingsPreferences(private val context: Context) {
         context.dataStore.edit {
             it[Keys.ENCRYPTED_SESSION] = ""
         }
+    }
+
+    suspend fun setCustomMuhafadzohLimitsJson(json: String) {
+        context.dataStore.edit { it[Keys.CUSTOM_MUHAFADZOH_LIMITS_JSON] = json }
+    }
+
+    suspend fun setCustomTaftisyCurriculumJson(json: String) {
+        context.dataStore.edit { it[Keys.CUSTOM_TAFTISY_CURRICULUM_JSON] = json }
+    }
+
+    suspend fun setExamSchedulesJson(json: String) {
+        context.dataStore.edit { it[Keys.EXAM_SCHEDULES_JSON] = json }
+    }
+
+    suspend fun setExaminerAssignmentsJson(json: String) {
+        context.dataStore.edit { it[Keys.EXAMINER_ASSIGNMENTS_JSON] = json }
+    }
+
+    suspend fun setOfficerAttendanceJson(json: String) {
+        context.dataStore.edit { it[Keys.OFFICER_ATTENDANCE_JSON] = json }
+    }
+
+    suspend fun setJuknisDocumentsJson(json: String) {
+        context.dataStore.edit { it[Keys.JUKNIS_DOCUMENTS_JSON] = json }
     }
 }

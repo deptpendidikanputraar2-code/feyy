@@ -90,6 +90,7 @@ import com.example.ui.components.PumpaktabCard
 import com.example.ui.components.PumpaktabLogoBadge
 import com.example.ui.components.SyncStatusPill
 import com.example.ui.components.ThemePickerSheet
+import com.example.ui.components.UserAvatarBadge
 import com.example.ui.theme.AppThemePreset
 import com.example.ui.theme.LocalPumpaktabColors
 import kotlinx.coroutines.delay
@@ -102,6 +103,7 @@ import java.util.Locale
 fun LoginScreen(
     feedPosts: List<FeedPostEntity>,
     userAccounts: List<UserAccountEntity>,
+    userPhotosMap: Map<String, String> = emptyMap(),
     isOnline: Boolean,
     isSyncing: Boolean,
     pendingCount: Int,
@@ -442,19 +444,11 @@ fun LoginScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primaryContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = post.authorName.firstOrNull()?.uppercase() ?: "P",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
+                                UserAvatarBadge(
+                                    name = post.authorName,
+                                    photoPath = userPhotosMap[post.authorName] ?: userPhotosMap[post.authorRole] ?: "",
+                                    size = 34.dp
+                                )
                                 Column {
                                     Text(
                                         text = post.authorName,

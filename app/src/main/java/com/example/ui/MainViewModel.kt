@@ -19,7 +19,13 @@ import com.example.data.local.RecipientReminderEntity
 import com.example.data.local.UserAccountEntity
 import com.example.data.local.UserPrefsState
 import com.example.domain.CurriculumData
+import com.example.domain.ExamScheduleItem
 import com.example.domain.ExamScoreValue
+import com.example.domain.ExaminerAssignment
+import com.example.domain.JuknisDocument
+import com.example.domain.OfficerAttendanceRecap
+import com.example.domain.OfficerAttendanceRecord
+import com.example.domain.OperationalAnalyticsEngine
 import com.example.domain.StudentItem
 import com.example.ui.theme.AppThemePreset
 import kotlinx.coroutines.Dispatchers
@@ -139,12 +145,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .map { parseMenuAccess(it.menuAccessJson) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, CurriculumData.DEFAULT_MENU_ACCESS)
 
+    val muhafadzohLimits: StateFlow<Map<String, Map<String, CurriculumData.MemorizationLimit>>> =
+        repo.muhafadzohLimitsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, CurriculumData.MEMORIZATION_LIMITS)
+
+    val taftisyCurriculum: StateFlow<Map<String, List<String>>> =
+        repo.taftisyCurriculumFlow.stateIn(viewModelScope, SharingStarted.Eagerly, CurriculumData.CURRICULUM)
+
+    val examSchedules: StateFlow<List<ExamScheduleItem>> =
+        repo.examSchedulesFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val examinerAssignments: StateFlow<List<ExaminerAssignment>> =
+        repo.examinerAssignmentsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val officerAttendance: StateFlow<List<OfficerAttendanceRecord>> =
+        repo.officerAttendanceFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val attendanceRecaps: StateFlow<List<OfficerAttendanceRecap>> = combine(
+        examinerAssignments,
+        officerAttendance
+    ) { assignments, records ->
+        OperationalAnalyticsEngine.computeAttendanceRecaps(assignments, records)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val juknisDocuments: StateFlow<List<JuknisDocument>> =
+        repo.juknisDocumentsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     private val _activeSession = MutableStateFlow<ActiveUserSession?>(null)
     val activeSession: StateFlow<ActiveUserSession?> = _activeSession.asStateFlow()
 
     val currentUserPhotoPath: StateFlow<String> = combine(activeSession, prefsState) { session, prefs ->
         resolvePhotoPath(session?.accountKey, prefs)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
+    val userPhotosMap: StateFlow<Map<String, String>> = combine(prefsState, userAccounts) { prefs, accounts ->
+        val result = mutableMapOf<String, String>()
+        val rawMap = runCatching { JSONObject(prefs.userProfilePhotosJson) }.getOrNull()
+        if (rawMap != null) {
+            rawMap.keys().forEach { key ->
+                val path = rawMap.optString(key, "")
+                if (path.isNotBlank() && (path.startsWith("http") || File(path).exists())) {
+                    result[key] = path
+                    accounts.firstOrNull { it.accountKey == key }?.let { acc ->
+                        result[acc.displayName] = path
+                    }
+                }
+            }
+        }
+        result
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
@@ -289,7 +337,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     "profilePhoto" -> {
                         if (session != null) {
-                            repo.prefs.setUserProfilePhoto(session.accountKey, path)
+                            repo.updateUserProfilePhoto(session, path, resetPhoto = false)
                         } else {
                             repo.prefs.setProfilePhotoPath(path)
                         }
@@ -324,7 +372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val currentPath = currentUserPhotoPath.value
                     VisualAssetManager.deleteAsset(currentPath)
                     if (session != null) {
-                        repo.prefs.setUserProfilePhoto(session.accountKey, "")
+                        repo.updateUserProfilePhoto(session, "", resetPhoto = true)
                     } else {
                         repo.prefs.setProfilePhotoPath("")
                     }
@@ -358,7 +406,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun markAllChecksTam(phase: String, student: StudentItem) {
-        val subjects = CurriculumData.CURRICULUM[student.type].orEmpty()
+        val subjects = taftisyCurriculum.value[student.type].orEmpty()
         val current = _draftChecks.value.toMutableMap()
         val phaseMap = current[phase]?.toMutableMap() ?: mutableMapOf()
         val stuMap = (checksMap.value[phase]?.get(student.id) ?: emptyMap()).toMutableMap()
@@ -599,7 +647,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     phase = phase,
                     scoresMap = scoresMap.value,
                     checksMap = checksMap.value,
-                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath,
+                    taftisyCurriculum = taftisyCurriculum.value
                 )
                 launch(Dispatchers.Main) {
                     onReady(file)
@@ -643,11 +692,243 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     students = targetStudents,
                     scoresMap = scoresMap.value,
                     checksMap = checksMap.value,
-                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath,
+                    taftisyCurriculum = taftisyCurriculum.value
                 )
                 launch(Dispatchers.Main) { onReady(file) }
             }.onFailure {
                 _uiMessage.emit("Gagal mencetak Kartu PDF: ${it.message}")
+            }
+        }
+    }
+
+    // --- Operasional: Batasan, Jadwal, Petugas, Absensi, Juknis ---
+
+    fun saveMuhafadzohLimit(
+        tingkatan: String,
+        semester: String,
+        nadhom: String,
+        r: String,
+        m: String,
+        j: String
+    ) {
+        viewModelScope.launch {
+            val sent = repo.saveMuhafadzohLimit(
+                tingkatan = tingkatan,
+                semester = semester,
+                limit = CurriculumData.MemorizationLimit(
+                    nadhom = nadhom.trim(),
+                    r = r.trim(),
+                    m = m.trim(),
+                    j = j.trim()
+                )
+            )
+            _uiMessage.emit(
+                if (sent) "Batasan Muhafadzoh $tingkatan (Smt $semester) disimpan & disinkronkan!"
+                else "Batasan Muhafadzoh disimpan offline, siap dikirim saat online."
+            )
+        }
+    }
+
+    fun deleteMuhafadzohLimit(tingkatan: String, semester: String) {
+        viewModelScope.launch {
+            repo.deleteMuhafadzohLimit(tingkatan, semester)
+            _uiMessage.emit("Batasan Muhafadzoh $tingkatan (Smt $semester) dihapus.")
+        }
+    }
+
+    fun resetMuhafadzohLimits() {
+        viewModelScope.launch {
+            repo.resetMuhafadzohLimits()
+            _uiMessage.emit("Batasan Muhafadzoh dikembalikan ke standar awal.")
+        }
+    }
+
+    fun saveTaftisyCurriculum(angkatan: String, books: List<String>) {
+        viewModelScope.launch {
+            val sent = repo.saveTaftisyCurriculum(angkatan, books)
+            _uiMessage.emit(
+                if (sent) "Batasan Taftisy Angkatan $angkatan disimpan & disinkronkan!"
+                else "Batasan Taftisy disimpan offline, siap dikirim saat online."
+            )
+        }
+    }
+
+    fun deleteTaftisyCurriculum(angkatan: String) {
+        viewModelScope.launch {
+            repo.deleteTaftisyCurriculum(angkatan)
+            _uiMessage.emit("Batasan Taftisy Angkatan $angkatan dihapus.")
+        }
+    }
+
+    fun resetTaftisyCurriculum() {
+        viewModelScope.launch {
+            repo.resetTaftisyCurriculum()
+            _uiMessage.emit("Batasan Taftisy dikembalikan ke standar awal.")
+        }
+    }
+
+    fun saveExamSchedule(item: ExamScheduleItem) {
+        viewModelScope.launch {
+            val sent = repo.saveExamSchedule(item.copy(updatedAt = System.currentTimeMillis()))
+            _uiMessage.emit(
+                if (sent) "Jadwal '${item.title}' disimpan & disinkronkan!"
+                else "Jadwal disimpan offline & masuk antrean sinkronisasi."
+            )
+        }
+    }
+
+    fun deleteExamSchedule(id: String) {
+        viewModelScope.launch {
+            repo.deleteExamSchedule(id)
+            _uiMessage.emit("Jadwal ujian dihapus.")
+        }
+    }
+
+    fun saveExaminerAssignment(item: ExaminerAssignment) {
+        viewModelScope.launch {
+            val sent = repo.saveExaminerAssignment(item.copy(updatedAt = System.currentTimeMillis()))
+            _uiMessage.emit(
+                if (sent) "Penugasan ${item.dutyRole} (${item.officerName}) disinkronkan!"
+                else "Penugasan disimpan offline & akan disinkronkan."
+            )
+        }
+    }
+
+    fun deleteExaminerAssignment(id: String) {
+        viewModelScope.launch {
+            repo.deleteExaminerAssignment(id)
+            _uiMessage.emit("Penugasan petugas dihapus.")
+        }
+    }
+
+    fun recordOfficerAttendance(
+        assignment: ExaminerAssignment,
+        sessionDate: String,
+        status: String,
+        substituteName: String,
+        notes: String
+    ) {
+        val recorder = _activeSession.value?.displayName ?: "Panitia"
+        viewModelScope.launch {
+            val cleanDate = sessionDate.trim()
+            val stableId = "abs_${assignment.id}_${cleanDate.replace(Regex("[^A-Za-z0-9]"), "_")}"
+            val record = OfficerAttendanceRecord(
+                id = stableId,
+                assignmentId = assignment.id,
+                officerName = assignment.officerName,
+                dutyRole = assignment.dutyRole,
+                phase = assignment.phase,
+                classOrRegu = assignment.classOrRegu,
+                sessionDate = cleanDate,
+                dayName = assignment.dayName,
+                timeRange = assignment.timeRange,
+                status = status,
+                substituteName = substituteName.trim(),
+                notes = notes.trim(),
+                recordedBy = recorder,
+                recordedAt = System.currentTimeMillis()
+            )
+            val sent = repo.saveOfficerAttendance(record)
+            _uiMessage.emit(
+                if (sent) "Absensi ${assignment.officerName}: $status tercatat & tersinkron!"
+                else "Absensi ${assignment.officerName}: $status disimpan offline."
+            )
+        }
+    }
+
+    fun markAllOfficersPresent(assignments: List<ExaminerAssignment>, sessionDate: String) {
+        val recorder = _activeSession.value?.displayName ?: "Panitia"
+        viewModelScope.launch {
+            val sent = repo.markAllOfficersPresent(assignments, sessionDate.trim(), recorder)
+            _uiMessage.emit(
+                if (sent) "${assignments.size} petugas ditandai Hadir & disinkronkan!"
+                else "${assignments.size} petugas ditandai Hadir (offline)."
+            )
+        }
+    }
+
+    fun uploadJuknisPdf(
+        uri: Uri,
+        title: String,
+        category: String,
+        phase: String,
+        description: String,
+        originalFileName: String
+    ) {
+        val uploader = _activeSession.value?.displayName ?: "Panitia"
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val (localPath, sizeBytes, pageCount) = PdfService.importJuknisPdf(
+                    appContext,
+                    uri,
+                    originalFileName
+                )
+                val doc = JuknisDocument(
+                    id = "juk_${System.currentTimeMillis()}",
+                    title = title.trim().ifBlank { originalFileName.removeSuffix(".pdf") },
+                    category = category,
+                    phase = phase,
+                    description = description.trim(),
+                    fileName = originalFileName.ifBlank { "juknis.pdf" },
+                    fileSizeBytes = sizeBytes,
+                    pageCount = pageCount,
+                    localPdfPath = localPath,
+                    driveUrl = "",
+                    uploadedBy = uploader,
+                    uploadedAt = System.currentTimeMillis()
+                )
+                val sent = repo.saveJuknisDocument(doc)
+                _uiMessage.emit(
+                    if (sent) "Dokumen '${doc.title}' berhasil diunggah ke Drive & disinkronkan!"
+                    else "Dokumen '${doc.title}' tersimpan di perangkat (akan diunggah ke Drive saat online)."
+                )
+            }.onFailure {
+                _uiMessage.emit("Gagal mengimpor PDF Juknis: ${it.message}")
+            }
+        }
+    }
+
+    fun deleteJuknisDocument(doc: JuknisDocument) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.deleteJuknisDocument(doc)
+            _uiMessage.emit("Dokumen '${doc.title}' dihapus.")
+        }
+    }
+
+    fun openOrDownloadJuknis(doc: JuknisDocument, onFileReady: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiMessage.emit("Menyiapkan dokumen '${doc.title}'...")
+            val res = repo.ensureJuknisLocalFile(doc)
+            res.onSuccess { file ->
+                launch(Dispatchers.Main) { onFileReady(file) }
+            }.onFailure { err ->
+                _uiMessage.emit(err.message ?: "Gagal membuka dokumen PDF.")
+            }
+        }
+    }
+
+    fun exportAttendanceRecapPdf(phaseFilter: String, roleFilter: String, onReady: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val filteredRecaps = OperationalAnalyticsEngine.computeAttendanceRecaps(
+                    assignments = examinerAssignments.value,
+                    records = officerAttendance.value,
+                    phaseFilter = phaseFilter,
+                    roleFilter = roleFilter
+                )
+                val file = PdfService.generateAttendanceRecapPdf(
+                    context = appContext,
+                    title = "Rekap Kehadiran Penyimak, Korektor & Badal",
+                    subtitle = "Fase: $phaseFilter • Peran: $roleFilter",
+                    recaps = filteredRecaps,
+                    records = officerAttendance.value,
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                )
+                launch(Dispatchers.Main) { onReady(file) }
+                _uiMessage.emit("PDF Rekap Kehadiran siap: ${file.name}")
+            }.onFailure {
+                _uiMessage.emit("Gagal membuat PDF Rekap: ${it.message}")
             }
         }
     }
@@ -675,6 +956,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "settings" to "set",
                 "data" to "data"
             )
+            val hasAgendaKey = json.contains("\"agenda\"")
             val result = mutableMapOf<String, List<String>>()
             obj.keys().forEach { role ->
                 val arr = obj.optJSONArray(role) ?: return@forEach
@@ -685,6 +967,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (!list.contains("surat") && (role == "Admin" || role == "Panitia" || role == "Wali Kelas")) {
                     list.add("surat")
+                }
+                if (!hasAgendaKey && !list.contains("agenda")) {
+                    list.add("agenda")
                 }
                 result[role] = list.distinct()
             }
@@ -697,10 +982,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val mapPath = runCatching {
                 JSONObject(prefs.userProfilePhotosJson).optString(accountKey, "")
             }.getOrDefault("")
-            if (mapPath.isNotBlank() && File(mapPath).exists()) {
+            if (mapPath.isNotBlank() && (mapPath.startsWith("http") || File(mapPath).exists())) {
                 return mapPath
             }
         }
-        return prefs.profilePhotoPath.takeIf { it.isNotBlank() && File(it).exists() } ?: ""
+        return prefs.profilePhotoPath.takeIf { it.isNotBlank() && (it.startsWith("http") || File(it).exists()) } ?: ""
     }
 }

@@ -7,14 +7,14 @@ object CurriculumData {
 
     val ROLES = listOf("Admin", "Penyimak", "Korektor", "Panitia", "Wali Kelas")
 
-    val MENU_IDS = listOf("dash", "nilai", "data", "surat", "feed", "set")
+    val MENU_IDS = listOf("dash", "nilai", "data", "agenda", "surat", "feed", "set")
 
     val DEFAULT_MENU_ACCESS: Map<String, List<String>> = mapOf(
-        "Admin" to listOf("dash", "nilai", "data", "surat", "feed", "set"),
-        "Panitia" to listOf("dash", "nilai", "data", "surat", "feed", "set"),
-        "Penyimak" to listOf("dash", "nilai", "data", "feed"),
-        "Korektor" to listOf("dash", "nilai", "data", "feed"),
-        "Wali Kelas" to listOf("dash", "data", "surat", "feed")
+        "Admin" to listOf("dash", "nilai", "data", "agenda", "surat", "feed", "set"),
+        "Panitia" to listOf("dash", "nilai", "data", "agenda", "surat", "feed", "set"),
+        "Penyimak" to listOf("dash", "nilai", "data", "agenda", "feed"),
+        "Korektor" to listOf("dash", "nilai", "data", "agenda", "feed"),
+        "Wali Kelas" to listOf("dash", "data", "agenda", "surat", "feed")
     )
 
     val CURRICULUM: Map<String, List<String>> = mapOf(
@@ -100,5 +100,115 @@ object CurriculumData {
         val digitsFromType = type.trim().takeWhile { it.isDigit() }
         if (digitsFromType.isNotEmpty()) return "Angkatan $digitsFromType"
         return "Angkatan Lainnya"
+    }
+
+    fun mergeMuhafadzohLimits(customJson: String): Map<String, Map<String, MemorizationLimit>> {
+        val merged = MEMORIZATION_LIMITS.mapValues { it.value.toMutableMap() }.toMutableMap()
+        if (customJson.isBlank() || customJson == "{}") return merged
+        return runCatching {
+            val root = org.json.JSONObject(customJson)
+            val removedArr = root.optJSONArray("__removed")
+            if (removedArr != null) {
+                for (i in 0 until removedArr.length()) {
+                    val token = removedArr.optString(i)
+                    val parts = token.split("::")
+                    if (parts.size == 2) {
+                        merged[parts[0]]?.remove(parts[1])
+                        if (merged[parts[0]]?.isEmpty() == true) merged.remove(parts[0])
+                    } else if (parts.size == 1) {
+                        merged.remove(parts[0])
+                    }
+                }
+            }
+            root.keys().forEach { tingkatan ->
+                if (tingkatan == "__removed") return@forEach
+                val semObj = root.optJSONObject(tingkatan) ?: return@forEach
+                val semMap = merged.getOrPut(tingkatan) { mutableMapOf() }
+                semObj.keys().forEach { semester ->
+                    val limObj = semObj.optJSONObject(semester) ?: return@forEach
+                    semMap[semester] = MemorizationLimit(
+                        nadhom = limObj.optString("nadhom", ""),
+                        r = limObj.optString("r", ""),
+                        m = limObj.optString("m", ""),
+                        j = limObj.optString("j", "")
+                    )
+                }
+            }
+            merged.mapValues { it.value.toMap() }
+        }.getOrDefault(MEMORIZATION_LIMITS)
+    }
+
+    fun encodeMuhafadzohLimits(
+        currentMap: Map<String, Map<String, MemorizationLimit>>
+    ): String {
+        val root = org.json.JSONObject()
+        val removed = org.json.JSONArray()
+        MEMORIZATION_LIMITS.forEach { (tingkatan, semMap) ->
+            semMap.keys.forEach { semester ->
+                if (currentMap[tingkatan]?.containsKey(semester) != true) {
+                    removed.put("$tingkatan::$semester")
+                }
+            }
+        }
+        if (removed.length() > 0) root.put("__removed", removed)
+        currentMap.forEach { (tingkatan, semMap) ->
+            val semObj = org.json.JSONObject()
+            semMap.forEach { (semester, lim) ->
+                val defaultLim = MEMORIZATION_LIMITS[tingkatan]?.get(semester)
+                if (defaultLim != lim) {
+                    semObj.put(
+                        semester,
+                        org.json.JSONObject().apply {
+                            put("nadhom", lim.nadhom)
+                            put("r", lim.r)
+                            put("m", lim.m)
+                            put("j", lim.j)
+                        }
+                    )
+                }
+            }
+            if (semObj.length() > 0) root.put(tingkatan, semObj)
+        }
+        return root.toString()
+    }
+
+    fun mergeTaftisyCurriculum(customJson: String): Map<String, List<String>> {
+        val merged = CURRICULUM.toMutableMap()
+        if (customJson.isBlank() || customJson == "{}") return merged
+        return runCatching {
+            val root = org.json.JSONObject(customJson)
+            val removedArr = root.optJSONArray("__removed")
+            if (removedArr != null) {
+                for (i in 0 until removedArr.length()) {
+                    merged.remove(removedArr.optString(i))
+                }
+            }
+            root.keys().forEach { angkatan ->
+                if (angkatan == "__removed") return@forEach
+                val arr = root.optJSONArray(angkatan) ?: return@forEach
+                val books = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val b = arr.optString(i).trim()
+                    if (b.isNotEmpty()) books.add(b)
+                }
+                merged[angkatan] = books
+            }
+            merged.toMap()
+        }.getOrDefault(CURRICULUM)
+    }
+
+    fun encodeTaftisyCurriculum(currentMap: Map<String, List<String>>): String {
+        val root = org.json.JSONObject()
+        val removed = org.json.JSONArray()
+        CURRICULUM.keys.forEach { angkatan ->
+            if (!currentMap.containsKey(angkatan)) removed.put(angkatan)
+        }
+        if (removed.length() > 0) root.put("__removed", removed)
+        currentMap.forEach { (angkatan, books) ->
+            if (CURRICULUM[angkatan] != books) {
+                root.put(angkatan, org.json.JSONArray(books))
+            }
+        }
+        return root.toString()
     }
 }

@@ -74,6 +74,7 @@ fun DataSantriScreen(
     students: List<StudentItem>,
     scoresMap: Map<String, Map<String, ExamScoreValue>>,
     checksMap: Map<String, Map<String, Map<String, Boolean>>>,
+    taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM,
     onExportDataPdf: (String, String, String, List<DataSantriPdfRow>, (File) -> Unit) -> Unit,
     onExportKartuPdf: (List<StudentItem>, (File) -> Unit) -> Unit
 ) {
@@ -94,7 +95,7 @@ fun DataSantriScreen(
         listOf("Semua Kelas") + gFiltered.map { it.classId }.distinct().sorted()
     }
 
-    val displayList = remember(students, scoresMap, checksMap, examPhase, gender, selectedClass, searchQuery) {
+    val displayList = remember(students, scoresMap, checksMap, examPhase, gender, selectedClass, searchQuery, taftisyCurriculum) {
         students
             .filter { s ->
                 val gMatch = when (gender) {
@@ -132,13 +133,13 @@ fun DataSantriScreen(
                     else -> "-"
                 }
 
-                val curr = CurriculumData.CURRICULUM[s.type].orEmpty()
+                val curr = taftisyCurriculum[s.type].orEmpty()
                 val checks = if (examPhase == "gabungan") {
                     val uChecks = checksMap["utama"]?.get(s.id).orEmpty()
                     val rChecks = checksMap["remidi"]?.get(s.id).orEmpty()
-                    if (com.example.domain.DashboardAnalyticsEngine.isTaftisyPassed(s, uChecks)) {
+                    if (com.example.domain.DashboardAnalyticsEngine.isTaftisyPassed(s, uChecks, taftisyCurriculum)) {
                         uChecks
-                    } else if (com.example.domain.DashboardAnalyticsEngine.isTaftisyRemidiParticipant(s, uChecks) && rChecks.isNotEmpty()) {
+                    } else if (com.example.domain.DashboardAnalyticsEngine.isTaftisyRemidiParticipant(s, uChecks, taftisyCurriculum) && rChecks.isNotEmpty()) {
                         val merged = uChecks.toMutableMap()
                         rChecks.forEach { (k, v) -> if (v) merged[k] = true }
                         merged

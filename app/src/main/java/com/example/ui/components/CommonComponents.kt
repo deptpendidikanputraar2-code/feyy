@@ -176,10 +176,11 @@ fun UserAvatarBadge(
     size: Dp = 36.dp,
     modifier: Modifier = Modifier
 ) {
-    val hasPhoto = !photoPath.isNullOrBlank() && File(photoPath).exists()
+    val hasPhoto = !photoPath.isNullOrBlank() && (photoPath.startsWith("http") || File(photoPath).exists())
     if (hasPhoto) {
+        val model: Any = if (photoPath!!.startsWith("http")) photoPath else File(photoPath)
         AsyncImage(
-            model = File(photoPath!!),
+            model = model,
             contentDescription = "Foto Profil $name",
             contentScale = ContentScale.Crop,
             modifier = modifier

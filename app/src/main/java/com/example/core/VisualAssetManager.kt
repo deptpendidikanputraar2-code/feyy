@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -54,11 +56,33 @@ object VisualAssetManager {
     }
 
     fun deleteAsset(path: String) {
-        if (path.isBlank()) return
+        if (path.isBlank() || path.startsWith("http")) return
         runCatching {
             val f = File(path)
             if (f.exists()) f.delete()
         }
+    }
+
+    fun encodeFileToBase64DataUri(path: String, maxDimension: Int = 1080): String? {
+        if (path.isBlank() || path.startsWith("http")) return null
+        return runCatching {
+            val file = File(path)
+            if (!file.exists()) return null
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            val sampleSize = calculateInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDimension)
+            val decoded = BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            ) ?: return null
+            val scaled = scaleDownIfNeeded(decoded, maxDimension)
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            if (scaled !== decoded) decoded.recycle()
+            scaled.recycle()
+            val encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            "data:image/jpeg;base64,$encoded"
+        }.getOrNull()
     }
 
     private fun calculateInSampleSize(width: Int, height: Int, maxDim: Int): Int {

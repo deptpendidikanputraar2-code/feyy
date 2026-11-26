@@ -114,14 +114,22 @@ object DashboardAnalyticsEngine {
         return bayan?.trim()?.equals("R", ignoreCase = true) == true
     }
 
-    fun isTaftisyPassed(student: StudentItem, checks: Map<String, Boolean>): Boolean {
-        val curr = CurriculumData.CURRICULUM[student.type].orEmpty()
+    fun isTaftisyPassed(
+        student: StudentItem,
+        checks: Map<String, Boolean>,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
+    ): Boolean {
+        val curr = taftisyCurriculum[student.type].orEmpty()
         if (curr.isEmpty() || checks.isEmpty()) return false
         return curr.all { checks[it] == true }
     }
 
-    fun isTaftisyRemidiParticipant(student: StudentItem, checks: Map<String, Boolean>): Boolean {
-        val curr = CurriculumData.CURRICULUM[student.type].orEmpty()
+    fun isTaftisyRemidiParticipant(
+        student: StudentItem,
+        checks: Map<String, Boolean>,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
+    ): Boolean {
+        val curr = taftisyCurriculum[student.type].orEmpty()
         if (curr.isEmpty() || checks.isEmpty()) return false
         return curr.count { checks[it] == true } < curr.size
     }
@@ -130,12 +138,13 @@ object DashboardAnalyticsEngine {
         student: StudentItem,
         isMuhafadzoh: Boolean,
         scoresMap: Map<String, Map<String, ExamScoreValue>>,
-        checksMap: Map<String, Map<String, Map<String, Boolean>>>
+        checksMap: Map<String, Map<String, Map<String, Boolean>>>,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): Boolean {
         return if (isMuhafadzoh) {
             isMuhafadzohRemidiParticipant(scoresMap["utama"]?.get(student.id)?.bayan)
         } else {
-            isTaftisyRemidiParticipant(student, checksMap["utama"]?.get(student.id).orEmpty())
+            isTaftisyRemidiParticipant(student, checksMap["utama"]?.get(student.id).orEmpty(), taftisyCurriculum)
         }
     }
 
@@ -175,7 +184,8 @@ object DashboardAnalyticsEngine {
         students: List<StudentItem>,
         checksMap: Map<String, Map<String, Map<String, Boolean>>>,
         examKind: ExamKind,
-        remidiFilter: RemidiDashboardFilter
+        remidiFilter: RemidiDashboardFilter,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): Map<String, Map<String, Boolean>> {
         return when (remidiFilter) {
             RemidiDashboardFilter.SESI_DIPILIH -> checksMap[examKind.phase].orEmpty()
@@ -191,8 +201,8 @@ object DashboardAnalyticsEngine {
                         val uChecks = utama[s.id].orEmpty()
                         val rChecks = remidi[s.id].orEmpty()
                         merged[s.id] = when {
-                            isTaftisyPassed(s, uChecks) -> uChecks
-                            isTaftisyRemidiParticipant(s, uChecks) && rChecks.isNotEmpty() -> {
+                            isTaftisyPassed(s, uChecks, taftisyCurriculum) -> uChecks
+                            isTaftisyRemidiParticipant(s, uChecks, taftisyCurriculum) && rChecks.isNotEmpty() -> {
                                 // Combine utama passed subjects + remidi checked subjects
                                 val combined = uChecks.toMutableMap()
                                 rChecks.forEach { (k, v) -> if (v) combined[k] = true }
@@ -214,7 +224,8 @@ object DashboardAnalyticsEngine {
         examKind: ExamKind,
         genderFilter: String,
         classFilter: String,
-        remidiFilter: RemidiDashboardFilter = RemidiDashboardFilter.SESI_DIPILIH
+        remidiFilter: RemidiDashboardFilter = RemidiDashboardFilter.SESI_DIPILIH,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): DashboardAnalytics {
         val genderFiltered = when (genderFilter) {
             "Putra" -> students.filter { it.gender.equals("Putra", ignoreCase = true) }
@@ -225,18 +236,18 @@ object DashboardAnalyticsEngine {
         val isMuh = examKind.isMuhafadzoh
 
         val baseForScope = if (remidiFilter == RemidiDashboardFilter.KHUSUS_REMIDI) {
-            genderFiltered.filter { needsUtamaRemidi(it, isMuh, scoresMap, checksMap) }
+            genderFiltered.filter { needsUtamaRemidi(it, isMuh, scoresMap, checksMap, taftisyCurriculum) }
         } else {
             genderFiltered
         }
 
         val effectiveScores = resolveEffectiveScores(scoresMap, examKind, remidiFilter)
-        val effectiveChecks = resolveEffectiveChecks(baseForScope, checksMap, examKind, remidiFilter)
+        val effectiveChecks = resolveEffectiveChecks(baseForScope, checksMap, examKind, remidiFilter, taftisyCurriculum)
 
         // Group by class within genderFilter & remidiFilter for full class & angkatan rankings
         val byClass = baseForScope.groupBy { it.classId }
         val allClassRecaps = byClass.entries.map { (cls, list) ->
-            buildClassRecap(cls, list, effectiveScores, effectiveChecks, isMuh)
+            buildClassRecap(cls, list, effectiveScores, effectiveChecks, isMuh, taftisyCurriculum)
         }.sortedBy { it.classId }
 
         val rankedClasses = allClassRecaps.sortedWith(
@@ -286,7 +297,8 @@ object DashboardAnalyticsEngine {
                         students = studentsByAngkatan[angkatan].orEmpty(),
                         phaseScores = effectiveScores,
                         phaseChecks = effectiveChecks,
-                        isMuh = isMuh
+                        isMuh = isMuh,
+                        taftisyCurriculum = taftisyCurriculum
                     )
                 }
                 AngkatanRankingItem(
@@ -347,7 +359,7 @@ object DashboardAnalyticsEngine {
                     }
                 }
             } else {
-                val curriculum = CurriculumData.CURRICULUM[student.type].orEmpty()
+                val curriculum = taftisyCurriculum[student.type].orEmpty()
                 val checks = effectiveChecks[student.id].orEmpty()
                 if (checks.isEmpty()) {
                     ghoib++
@@ -381,18 +393,18 @@ object DashboardAnalyticsEngine {
             val passedUtama = if (isMuh) {
                 isMuhafadzohPassed(scoresMap["utama"]?.get(s.id)?.bayan)
             } else {
-                isTaftisyPassed(s, checksMap["utama"]?.get(s.id).orEmpty())
+                isTaftisyPassed(s, checksMap["utama"]?.get(s.id).orEmpty(), taftisyCurriculum)
             }
             if (passedUtama) {
                 passedUtamaCount++
-            } else if (needsUtamaRemidi(s, isMuh, scoresMap, checksMap)) {
+            } else if (needsUtamaRemidi(s, isMuh, scoresMap, checksMap, taftisyCurriculum)) {
                 needRemidiCount++
                 val passedRemidi = if (isMuh) {
                     isMuhafadzohPassed(scoresMap["remidi"]?.get(s.id)?.bayan)
                 } else {
                     val mergedChecks = checksMap["utama"]?.get(s.id).orEmpty().toMutableMap()
                     checksMap["remidi"]?.get(s.id).orEmpty().forEach { (k, v) -> if (v) mergedChecks[k] = true }
-                    isTaftisyPassed(s, mergedChecks)
+                    isTaftisyPassed(s, mergedChecks, taftisyCurriculum)
                 }
                 if (passedRemidi) passedViaRemidiCount++
             }
@@ -436,7 +448,8 @@ object DashboardAnalyticsEngine {
         students: List<StudentItem>,
         phaseScores: Map<String, ExamScoreValue>,
         phaseChecks: Map<String, Map<String, Boolean>>,
-        isMuh: Boolean
+        isMuh: Boolean,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): ClassRecapItem {
         var j = 0
         var m = 0
@@ -455,7 +468,7 @@ object DashboardAnalyticsEngine {
                     else -> { ghoib++ }
                 }
             } else {
-                val curr = CurriculumData.CURRICULUM[s.type].orEmpty()
+                val curr = taftisyCurriculum[s.type].orEmpty()
                 val checks = phaseChecks[s.id].orEmpty()
                 if (checks.isEmpty()) {
                     ghoib++
@@ -489,7 +502,8 @@ object DashboardAnalyticsEngine {
             students = students,
             phaseScores = phaseScores,
             phaseChecks = phaseChecks,
-            isMuh = isMuh
+            isMuh = isMuh,
+            taftisyCurriculum = taftisyCurriculum
         )
 
         return ClassRecapItem(
@@ -515,7 +529,8 @@ object DashboardAnalyticsEngine {
         students: List<StudentItem>,
         phaseScores: Map<String, ExamScoreValue>,
         phaseChecks: Map<String, Map<String, Boolean>>,
-        isMuh: Boolean
+        isMuh: Boolean,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): Int {
         if (students.isEmpty()) return 0
         var passed = 0
@@ -523,7 +538,7 @@ object DashboardAnalyticsEngine {
             if (isMuh) {
                 if (isMuhafadzohPassed(phaseScores[s.id]?.bayan)) passed++
             } else {
-                if (isTaftisyPassed(s, phaseChecks[s.id].orEmpty())) passed++
+                if (isTaftisyPassed(s, phaseChecks[s.id].orEmpty(), taftisyCurriculum)) passed++
             }
         }
         return ((passed * 100.0) / students.size).toInt()
@@ -533,7 +548,8 @@ object DashboardAnalyticsEngine {
         students: List<StudentItem>,
         phaseScores: Map<String, ExamScoreValue>,
         phaseChecks: Map<String, Map<String, Boolean>>,
-        isMuh: Boolean
+        isMuh: Boolean,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): Pair<String, String> {
         val putra = students.filter { it.gender.equals("Putra", ignoreCase = true) }
         val putri = students.filter { it.gender.equals("Putri", ignoreCase = true) }
@@ -546,8 +562,8 @@ object DashboardAnalyticsEngine {
                 label to label
             }
             else -> {
-                val putraRate = computeCohortSuccessRate(putra, phaseScores, phaseChecks, isMuh)
-                val putriRate = computeCohortSuccessRate(putri, phaseScores, phaseChecks, isMuh)
+                val putraRate = computeCohortSuccessRate(putra, phaseScores, phaseChecks, isMuh, taftisyCurriculum)
+                val putriRate = computeCohortSuccessRate(putri, phaseScores, phaseChecks, isMuh, taftisyCurriculum)
                 val best = when {
                     putraRate > putriRate -> "Putra"
                     putriRate > putraRate -> "Putri"

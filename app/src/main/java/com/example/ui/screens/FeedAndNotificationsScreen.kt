@@ -84,6 +84,7 @@ import java.util.Locale
 fun FeedAndNotificationsScreen(
     session: ActiveUserSession,
     currentUserPhotoPath: String = "",
+    userPhotosMap: Map<String, String> = emptyMap(),
     feedPosts: List<FeedPostEntity>,
     notifications: List<AppNotificationEntity>,
     unreadCount: Int,
@@ -114,6 +115,7 @@ fun FeedAndNotificationsScreen(
             FeedPostsTab(
                 session = session,
                 currentUserPhotoPath = currentUserPhotoPath,
+                userPhotosMap = userPhotosMap,
                 feedPosts = feedPosts,
                 onPostFeed = onPostFeed,
                 onToggleLike = onToggleLike,
@@ -132,6 +134,7 @@ fun FeedAndNotificationsScreen(
 private fun FeedPostsTab(
     session: ActiveUserSession,
     currentUserPhotoPath: String,
+    userPhotosMap: Map<String, String>,
     feedPosts: List<FeedPostEntity>,
     onPostFeed: (String, String?) -> Unit,
     onToggleLike: (FeedPostEntity) -> Unit,
@@ -245,6 +248,7 @@ private fun FeedPostsTab(
                     nowMillis = nowMillis,
                     currentUserName = session.displayName,
                     currentUserPhotoPath = currentUserPhotoPath,
+                    userPhotosMap = userPhotosMap,
                     onLike = { onToggleLike(post) },
                     onAddComment = { comment -> onAddComment(post, comment) },
                     onShare = {
@@ -264,6 +268,7 @@ private fun FeedPostCard(
     nowMillis: Long,
     currentUserName: String,
     currentUserPhotoPath: String,
+    userPhotosMap: Map<String, String>,
     onLike: () -> Unit,
     onAddComment: (String) -> Unit,
     onShare: () -> Unit
@@ -284,7 +289,9 @@ private fun FeedPostCard(
     var showComments by remember { mutableStateOf(false) }
     var commentDraft by remember { mutableStateOf("") }
     val realtimeLabel = FeedTimeFormatter.formatRelativeRealtime(post.createdAt, nowMillis, post.timeLabel)
-    val authorPhoto = if (post.authorName.equals(currentUserName, ignoreCase = true)) currentUserPhotoPath else ""
+    val authorPhoto = userPhotosMap[post.authorName]
+        ?: userPhotosMap[post.authorRole]
+        ?: if (post.authorName.equals(currentUserName, ignoreCase = true)) currentUserPhotoPath else ""
 
     PumpaktabCard {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

@@ -1,5 +1,6 @@
 package com.example.core
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -11,13 +12,19 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Base64
 import androidx.core.content.FileProvider
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScoreValue
+import com.example.domain.OfficerAttendanceRecap
+import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.StudentItem
 import java.io.File
 import java.io.FileOutputStream
@@ -40,6 +47,70 @@ object PdfService {
 
     private fun getExportsDir(context: Context): File {
         return File(context.filesDir, "exported_pdfs").apply { if (!exists()) mkdirs() }
+    }
+
+    fun getJuknisDir(context: Context): File {
+        return File(context.filesDir, "juknis_pdfs").apply { if (!exists()) mkdirs() }
+    }
+
+    fun importJuknisPdf(context: Context, uri: Uri, fileName: String): Triple<String, Long, Int> {
+        val dir = getJuknisDir(context)
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "juknis.pdf" }
+        val dest = File(dir, "juknis_${System.currentTimeMillis()}_$safeName")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(dest).use { output ->
+                input.copyTo(output)
+            }
+        } ?: error("Gagal membaca berkas PDF yang dipilih.")
+        val sizeBytes = dest.length()
+        val pageCount = countPdfPages(dest)
+        return Triple(dest.absolutePath, sizeBytes, pageCount)
+    }
+
+    fun countPdfPages(file: File): Int {
+        if (!file.exists()) return 1
+        return runCatching {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    renderer.pageCount.coerceAtLeast(1)
+                }
+            }
+        }.getOrDefault(1)
+    }
+
+    fun encodePdfToBase64DataUri(path: String, maxBytes: Long = 10L * 1024L * 1024L): String? {
+        val f = File(path)
+        if (!f.exists() || f.length() > maxBytes) return null
+        val bytes = runCatching { f.readBytes() }.getOrNull() ?: return null
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return "data:application/pdf;base64,$b64"
+    }
+
+    fun savePdfToDownloads(context: Context, sourceFile: File, displayFileName: String): Result<String> {
+        if (!sourceFile.exists()) return Result.failure(IllegalStateException("File PDF belum tersedia."))
+        val safeTitle = if (displayFileName.endsWith(".pdf", ignoreCase = true)) displayFileName else "$displayFileName.pdf"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeTitle)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PUMPAKTAB")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("Gagal membuat berkas di folder Downloads.")
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: error("Gagal menulis berkas PDF.")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                "Tersimpan di Downloads/PUMPAKTAB/$safeTitle"
+            }
+        } else {
+            Result.failure(UnsupportedOperationException("USE_SAF"))
+        }
     }
 
     fun importPdfTemplate(context: Context, uri: Uri, customName: String): ImportedPdfTemplate {
@@ -331,7 +402,8 @@ object PdfService {
         students: List<StudentItem>,
         scoresMap: Map<String, Map<String, ExamScoreValue>>,
         checksMap: Map<String, Map<String, Map<String, Boolean>>>,
-        blangkoLogoPath: String? = null
+        blangkoLogoPath: String? = null,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): File {
         val doc = PdfDocument()
         // F4 Portrait in points (~215mm x 330mm -> 609 x 935 pt)
@@ -398,7 +470,7 @@ object PdfService {
                 } ?: "-"
 
                 fun tafStatus(phase: String): String {
-                    val curr = CurriculumData.CURRICULUM[student.type].orEmpty()
+                    val curr = taftisyCurriculum[student.type].orEmpty()
                     val checks = checksMap[phase]?.get(student.id).orEmpty()
                     if (checks.isEmpty()) return "-"
                     val cnt = curr.count { checks[it] == true }
@@ -451,7 +523,8 @@ object PdfService {
         phase: String,
         scoresMap: Map<String, Map<String, ExamScoreValue>>,
         checksMap: Map<String, Map<String, Map<String, Boolean>>>,
-        blangkoLogoPath: String? = null
+        blangkoLogoPath: String? = null,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): File {
         val doc = PdfDocument()
         // F4 Landscape: 935 x 609 pt
@@ -517,7 +590,7 @@ object PdfService {
             canvas.drawText(s.name.uppercase().take(34), 76f, y + 16f, boldPaint)
             canvas.drawText(s.classId, 330f, y + 16f, cellPaint)
             if (isTaftisy) {
-                val curr = CurriculumData.CURRICULUM[s.type].orEmpty()
+                val curr = taftisyCurriculum[s.type].orEmpty()
                 val checks = checksMap[phase]?.get(s.id).orEmpty()
                 val cnt = curr.count { checks[it] == true }
                 val pred = when {
@@ -550,6 +623,110 @@ object PdfService {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, chooserTitle))
+    }
+
+    fun generateAttendanceRecapPdf(
+        context: Context,
+        title: String,
+        subtitle: String,
+        recaps: List<OfficerAttendanceRecap>,
+        records: List<OfficerAttendanceRecord>,
+        blangkoLogoPath: String? = null
+    ): File {
+        val doc = PdfDocument()
+        val pageWidth = 612
+        val pageHeight = 792
+        val rowsPerPage = 22
+        val chunks = recaps.chunked(rowsPerPage).ifEmpty { listOf(emptyList()) }
+
+        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val smallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.DKGRAY
+            textSize = 9f
+        }
+        val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 8.8f
+        }
+        val boldCellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 8.8f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val borderPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeWidth = 0.8f
+        }
+        val headerBg = Paint().apply {
+            color = Color.parseColor("#E2E8F0")
+            style = Paint.Style.FILL
+        }
+
+        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+        val totalHadir = recaps.sumOf { it.hadirCount }
+        val totalBadal = recaps.sumOf { it.servedAsBadalCount }
+
+        chunks.forEachIndexed { pageIdx, pageRows ->
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIdx + 1).create())
+            val canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+
+            if (kopLogo != null) {
+                canvas.drawBitmap(kopLogo, null, RectF(30f, 18f, 62f, 50f), null)
+            }
+            canvas.drawText(title.uppercase(), pageWidth / 2f + 12f, 35f, headerPaint)
+            canvas.drawText(
+                "$subtitle  |  Total Catatan: ${records.size} • Hadir: $totalHadir • Badal: $totalBadal  |  Hal ${pageIdx + 1}/${chunks.size}",
+                30f,
+                58f,
+                smallPaint
+            )
+
+            var y = 72f
+            val colX = floatArrayOf(30f, 54f, 200f, 278f, 320f, 362f, 404f, 446f, 496f, 582f)
+            val rowH = 24f
+
+            canvas.drawRect(colX.first(), y, colX.last(), y + rowH, headerBg)
+            canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
+            val titles = listOf("NO", "NAMA PETUGAS", "PERAN", "HDR", "IZN", "SKT", "ALP", "BADAL", "PERSEN")
+            titles.forEachIndexed { idx, t ->
+                canvas.drawText(t, colX[idx] + 3f, y + 16f, boldCellPaint)
+                if (idx > 0) canvas.drawLine(colX[idx], y, colX[idx], y + rowH, borderPaint)
+            }
+            y += rowH
+
+            pageRows.forEachIndexed { idx, r ->
+                val globalNo = pageIdx * rowsPerPage + idx + 1
+                canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
+                for (c in 1 until colX.size - 1) {
+                    canvas.drawLine(colX[c], y, colX[c], y + rowH, borderPaint)
+                }
+                canvas.drawText(globalNo.toString(), colX[0] + 4f, y + 15f, cellPaint)
+                canvas.drawText(r.officerName.take(22), colX[1] + 4f, y + 15f, boldCellPaint)
+                canvas.drawText(r.dutyRoles.joinToString("/").take(12), colX[2] + 3f, y + 15f, smallPaint)
+                canvas.drawText(r.hadirCount.toString(), colX[3] + 10f, y + 15f, boldCellPaint)
+                canvas.drawText(r.izinCount.toString(), colX[4] + 10f, y + 15f, cellPaint)
+                canvas.drawText(r.sakitCount.toString(), colX[5] + 10f, y + 15f, cellPaint)
+                canvas.drawText(r.alphaCount.toString(), colX[6] + 10f, y + 15f, cellPaint)
+                canvas.drawText("${r.servedAsBadalCount}x", colX[7] + 10f, y + 15f, cellPaint)
+                canvas.drawText("${r.attendanceRatePercent}% (${r.totalSessions})", colX[8] + 4f, y + 15f, boldCellPaint)
+                y += rowH
+            }
+
+            doc.finishPage(page)
+        }
+        kopLogo?.recycle()
+
+        val outFile = File(getExportsDir(context), "Rekap_Kehadiran_Petugas_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(outFile).use { doc.writeTo(it) }
+        doc.close()
+        return outFile
     }
 
     fun openPdfFile(context: Context, file: File) {

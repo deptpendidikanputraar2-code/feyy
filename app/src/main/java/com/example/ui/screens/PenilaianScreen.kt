@@ -40,6 +40,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +80,10 @@ fun PenilaianScreen(
     students: List<StudentItem>,
     scoresMap: Map<String, Map<String, ExamScoreValue>>,
     checksMap: Map<String, Map<String, Map<String, Boolean>>>,
+    muhafadzohLimits: Map<String, Map<String, CurriculumData.MemorizationLimit>> = CurriculumData.MEMORIZATION_LIMITS,
+    taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM,
+    canEditLimits: Boolean = false,
+    onOpenEditLimits: () -> Unit = {},
     onUpdateScore: (phase: String, studentId: String, score: String, bayan: String) -> Unit,
     onUpdateCheck: (phase: String, studentId: String, subject: String, checked: Boolean) -> Unit,
     onMarkAllTam: (phase: String, student: StudentItem) -> Unit,
@@ -104,14 +109,15 @@ fun PenilaianScreen(
     val genderStudents = remember(students, gender) {
         students.filter { it.gender.equals(gender, ignoreCase = true) }
     }
-    val remidiScopeStudents = remember(genderStudents, isRemidi, onlyNeedRemidi, isTaftisy, scoresMap, checksMap) {
+    val remidiScopeStudents = remember(genderStudents, isRemidi, onlyNeedRemidi, isTaftisy, scoresMap, checksMap, taftisyCurriculum) {
         if (isRemidi && onlyNeedRemidi) {
             genderStudents.filter { stu ->
                 com.example.domain.DashboardAnalyticsEngine.needsUtamaRemidi(
                     student = stu,
                     isMuhafadzoh = !isTaftisy,
                     scoresMap = scoresMap,
-                    checksMap = checksMap
+                    checksMap = checksMap,
+                    taftisyCurriculum = taftisyCurriculum
                 )
             }
         } else {
@@ -166,9 +172,9 @@ fun PenilaianScreen(
     }
 
     val uniqueTypes = remember(displayStudents) { displayStudents.map { it.type }.distinct() }
-    val sampleLimit = remember(displayStudents, semester) {
+    val sampleLimit = remember(displayStudents, semester, muhafadzohLimits) {
         val type = displayStudents.firstOrNull()?.type
-        type?.let { CurriculumData.MEMORIZATION_LIMITS[it]?.get(semester) }
+        type?.let { muhafadzohLimits[it]?.get(semester) }
     }
 
     LazyColumn(
@@ -274,18 +280,33 @@ fun PenilaianScreen(
         if (displayStudents.isNotEmpty()) {
             item {
                 PumpaktabCard {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.MenuBook, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                        Text(
-                            text = if (isTaftisy) "Kurikulum Kitab (${uniqueTypes.joinToString(", ")})"
-                            else "Batas Hafalan • ${sampleLimit?.nadhom ?: "Campuran"}",
-                            style = MaterialTheme.typography.titleMedium
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.MenuBook, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                            Text(
+                                text = if (isTaftisy) "Kurikulum Kitab (${uniqueTypes.joinToString(", ")})"
+                                else "Batas Hafalan • ${sampleLimit?.nadhom ?: "Campuran"}",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                        if (canEditLimits) {
+                            TextButton(onClick = onOpenEditLimits) {
+                                Text("Ubah")
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     if (isTaftisy) {
                         uniqueTypes.forEach { type ->
-                            val books = CurriculumData.CURRICULUM[type].orEmpty()
+                            val books = taftisyCurriculum[type].orEmpty()
                             Text(
                                 text = "Tipe $type: ${books.joinToString(", ")}",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -355,7 +376,7 @@ fun PenilaianScreen(
             itemsIndexed(displayStudents, key = { _, s -> s.id }) { idx, student ->
                 val stuScore = scoresMap[phase]?.get(student.id)
                 val stuChecks = checksMap[phase]?.get(student.id).orEmpty()
-                val curriculum = CurriculumData.CURRICULUM[student.type].orEmpty()
+                val curriculum = taftisyCurriculum[student.type].orEmpty()
                 val checkedCount = curriculum.count { stuChecks[it] == true }
 
                 Surface(
@@ -468,7 +489,7 @@ fun PenilaianScreen(
         val currentStudent = displayStudents[popupIdx]
         val utamaRefText = if (isRemidi) {
             if (isTaftisy) {
-                val curr = CurriculumData.CURRICULUM[currentStudent.type].orEmpty()
+                val curr = taftisyCurriculum[currentStudent.type].orEmpty()
                 val uChecks = checksMap["utama"]?.get(currentStudent.id).orEmpty()
                 val missing = curr.filter { uChecks[it] != true }
                 if (uChecks.isEmpty()) "Nilai Utama: Ghoib" else if (missing.isEmpty()) "Nilai Utama: Tam" else "Utama Kurang: ${missing.joinToString(", ")}"
@@ -481,6 +502,7 @@ fun PenilaianScreen(
         if (isTaftisy) {
             TaftisyScoreDialog(
                 student = currentStudent,
+                curriculum = taftisyCurriculum[currentStudent.type].orEmpty(),
                 checks = checksMap[phase]?.get(currentStudent.id).orEmpty(),
                 utamaReference = utamaRefText,
                 onToggleSubject = { sub, next -> onUpdateCheck(phase, currentStudent.id, sub, next) },
@@ -491,7 +513,7 @@ fun PenilaianScreen(
                 }
             )
         } else {
-            val limits = CurriculumData.MEMORIZATION_LIMITS[currentStudent.type]?.get(semester)
+            val limits = muhafadzohLimits[currentStudent.type]?.get(semester)
             val existing = scoresMap[phase]?.get(currentStudent.id) ?: ExamScoreValue()
             MuhafadzohScoreDialog(
                 student = currentStudent,
@@ -655,6 +677,7 @@ private fun MuhafadzohScoreDialog(
 @Composable
 private fun TaftisyScoreDialog(
     student: StudentItem,
+    curriculum: List<String>,
     checks: Map<String, Boolean>,
     utamaReference: String?,
     onToggleSubject: (String, Boolean) -> Unit,
@@ -663,7 +686,6 @@ private fun TaftisyScoreDialog(
     onNext: () -> Unit
 ) {
     val semantic = LocalPumpaktabColors.current
-    val curriculum = CurriculumData.CURRICULUM[student.type].orEmpty()
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(

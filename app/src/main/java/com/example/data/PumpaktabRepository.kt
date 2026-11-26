@@ -3,7 +3,9 @@ package com.example.data
 import android.content.Context
 import com.example.core.AppNotificationManager
 import com.example.core.FeedTimeFormatter
+import com.example.core.PdfService
 import com.example.core.SecurityManager
+import com.example.core.VisualAssetManager
 import com.example.data.local.AppDao
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppNotificationEntity
@@ -19,7 +21,12 @@ import com.example.data.local.UserAccountEntity
 import com.example.data.remote.AppsScriptClient
 import com.example.data.remote.NetworkMonitor
 import com.example.domain.CurriculumData
+import com.example.domain.ExamScheduleItem
 import com.example.domain.ExamScoreValue
+import com.example.domain.ExaminerAssignment
+import com.example.domain.JuknisDocument
+import com.example.domain.OfficerAttendanceRecord
+import com.example.domain.OperationalAnalyticsEngine
 import com.example.domain.StudentItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,9 +35,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 data class ActiveUserSession(
@@ -90,6 +100,24 @@ class PumpaktabRepository(private val context: Context) {
     val pendingSyncFlow: Flow<List<PendingSyncEntity>> = dao.observePendingSync()
     val notificationsFlow: Flow<List<AppNotificationEntity>> = dao.observeNotifications()
 
+    val muhafadzohLimitsFlow: Flow<Map<String, Map<String, CurriculumData.MemorizationLimit>>> =
+        prefs.prefsFlow.map { CurriculumData.mergeMuhafadzohLimits(it.customMuhafadzohLimitsJson) }
+
+    val taftisyCurriculumFlow: Flow<Map<String, List<String>>> =
+        prefs.prefsFlow.map { CurriculumData.mergeTaftisyCurriculum(it.customTaftisyCurriculumJson) }
+
+    val examSchedulesFlow: Flow<List<ExamScheduleItem>> =
+        prefs.prefsFlow.map { OperationalAnalyticsEngine.parseSchedules(it.examSchedulesJson) }
+
+    val examinerAssignmentsFlow: Flow<List<ExaminerAssignment>> =
+        prefs.prefsFlow.map { OperationalAnalyticsEngine.parseAssignments(it.examinerAssignmentsJson) }
+
+    val officerAttendanceFlow: Flow<List<OfficerAttendanceRecord>> =
+        prefs.prefsFlow.map { OperationalAnalyticsEngine.parseAttendanceRecords(it.officerAttendanceJson) }
+
+    val juknisDocumentsFlow: Flow<List<JuknisDocument>> =
+        prefs.prefsFlow.map { OperationalAnalyticsEngine.parseJuknisDocuments(it.juknisDocumentsJson) }
+
     suspend fun ensureDefaultSeedIfEmpty() {
         // Seed default role placeholders only if completely empty offline so first-time offline boot works gracefully
         // Once online sync runs, actual passwords and students from Google Sheet replace/update these.
@@ -119,11 +147,11 @@ class PumpaktabRepository(private val context: Context) {
         }
         _isSyncing.value = true
         return try {
-            // 1. Flush outgoing offline queue first
+            // 1. Flush outgoing offline queue first (including pending media uploads)
             var flushed = 0
             val pending = dao.getPendingSyncOnce()
             for (item in pending) {
-                val res = AppsScriptClient.postAction(item.action, item.payloadJson)
+                val res = sendActionWithMedia(item.action, item.payloadJson)
                 if (res.isSuccess) {
                     dao.deletePendingSync(item.id)
                     flushed++
@@ -201,24 +229,65 @@ class PumpaktabRepository(private val context: Context) {
                 dao.upsertExamRecords(newExamEntities)
             }
 
-            // Upsert remote role passwords encrypted locally via Android Keystore
+            // Upsert remote role/user credentials & profiles encrypted locally via Android Keystore
             val existingUsers = dao.getAllUserAccountsOnce().associateBy { it.accountKey }
+            val remoteProfilesMap = remote.userProfiles.associateBy { it.accountKey }
+            val allRemoteAccountKeys = (remote.users.keys + remoteProfilesMap.keys).distinct()
             val updatedUsers = mutableListOf<UserAccountEntity>()
-            remote.users.forEach { (roleOrUser, plainPwd) ->
-                val existing = existingUsers[roleOrUser]
+            val remotePhotosToMerge = mutableMapOf<String, Pair<String, Boolean>>()
+
+            allRemoteAccountKeys.forEach { accountKey ->
+                val existing = existingUsers[accountKey]
+                val pwdFromSheet = remote.users[accountKey]
+                val prof = remoteProfilesMap[accountKey]
+                val isCustomAccount = !CurriculumData.ROLES.contains(accountKey)
+
+                val resolvedEncryptedPwd = if (!pwdFromSheet.isNullOrBlank()) {
+                    val existingDecrypted = existing?.encryptedPassword?.let { SecurityManager.decrypt(it) }.orEmpty()
+                    if (existingDecrypted.isNotBlank() && SecurityManager.sha256(existingDecrypted) == pwdFromSheet) {
+                        existing!!.encryptedPassword
+                    } else {
+                        SecurityManager.encrypt(pwdFromSheet)
+                    }
+                } else {
+                    existing?.encryptedPassword.orEmpty()
+                }
+
+                val useRemoteProfile = prof != null && (existing == null || prof.updatedAt >= existing.updatedAt)
+                val resolvedName = if (useRemoteProfile && prof!!.displayName.isNotBlank()) {
+                    prof.displayName
+                } else {
+                    existing?.displayName ?: accountKey
+                }
+                val resolvedRole = if (useRemoteProfile && prof!!.role.isNotBlank()) {
+                    prof.role
+                } else {
+                    existing?.role ?: if (CurriculumData.ROLES.contains(accountKey)) accountKey else "Panitia"
+                }
+                val resolvedUpdatedAt = maxOf(existing?.updatedAt ?: 0L, prof?.updatedAt ?: 0L)
+
                 updatedUsers.add(
                     UserAccountEntity(
-                        accountKey = roleOrUser,
-                        displayName = existing?.displayName ?: roleOrUser,
-                        role = existing?.role ?: roleOrUser,
-                        encryptedPassword = SecurityManager.encrypt(plainPwd),
+                        accountKey = accountKey,
+                        displayName = resolvedName,
+                        role = resolvedRole,
+                        encryptedPassword = resolvedEncryptedPwd,
                         biometricEnabled = existing?.biometricEnabled ?: false,
-                        isRegisteredLocally = existing?.isRegisteredLocally ?: false
+                        isRegisteredLocally = existing?.isRegisteredLocally ?: isCustomAccount,
+                        updatedAt = resolvedUpdatedAt
                     )
                 )
+
+                if (prof != null) {
+                    val isNewerRemote = existing == null || prof.updatedAt > existing.updatedAt
+                    remotePhotosToMerge[accountKey] = prof.photoUrl to isNewerRemote
+                }
             }
             if (updatedUsers.isNotEmpty()) {
                 dao.upsertUserAccounts(updatedUsers)
+            }
+            if (remotePhotosToMerge.isNotEmpty()) {
+                prefs.mergeRemoteUserPhotos(remotePhotosToMerge)
             }
 
             // Upsert feed posts (preserve existing timestamps and local photos)
@@ -234,13 +303,19 @@ class PumpaktabRepository(private val context: Context) {
                     val resolvedTimeLabel = existing?.timeLabel?.takeIf {
                         it.isNotBlank() && !it.equals("Baru saja", ignoreCase = true)
                     } ?: p.time.takeIf { it.isNotBlank() } ?: FeedTimeFormatter.formatExact(resolvedCreatedAt)
+                    val resolvedImage = when {
+                        !existing?.imageUrl.isNullOrBlank() &&
+                            existing!!.imageUrl!!.startsWith("/") &&
+                            File(existing.imageUrl!!).exists() -> existing.imageUrl
+                        else -> p.imageUrl ?: existing?.imageUrl
+                    }
                     FeedPostEntity(
                         id = p.id,
                         authorName = p.authorName,
                         authorRole = p.authorRole,
                         timeLabel = resolvedTimeLabel,
                         text = p.text,
-                        imageUrl = p.imageUrl ?: existing?.imageUrl,
+                        imageUrl = resolvedImage,
                         likesJson = p.likesJson,
                         commentsJson = p.commentsJson,
                         createdAt = resolvedCreatedAt
@@ -249,18 +324,113 @@ class PumpaktabRepository(private val context: Context) {
                 dao.upsertFeedPosts(entities)
             }
 
-            // Update settings
+            // Upsert Surat Archive & Reminders
+            var newSuratCount = 0
+            if (remote.suratList.isNotEmpty()) {
+                val existingSuratMap = dao.getAllLetterArchivesOnce().associateBy { it.id }
+                val suratEntities = remote.suratList.map { s ->
+                    val existing = existingSuratMap[s.id]
+                    if (existing == null) newSuratCount++
+                    LetterArchiveEntity(
+                        id = s.id,
+                        letterNumber = s.letterNumber,
+                        title = s.title,
+                        category = s.category,
+                        direction = s.direction,
+                        templateId = existing?.templateId,
+                        sender = s.sender,
+                        recipientsSummary = s.recipients,
+                        bodyContent = s.bodyContent,
+                        attachmentPdfPath = existing?.attachmentPdfPath,
+                        generatedPdfPath = existing?.generatedPdfPath,
+                        status = s.status,
+                        dueDateMillis = s.dueDateMillis,
+                        reminderIntervalHours = s.reminderIntervalHours,
+                        createdAt = s.createdAt
+                    )
+                }
+                dao.upsertLetterArchives(suratEntities)
+            }
+
+            if (remote.reminders.isNotEmpty()) {
+                val existingRemMap = dao.getAllRecipientRemindersOnce().associateBy { it.id }
+                val remEntities = remote.reminders.map { r ->
+                    val existing = existingRemMap[r.id]
+                    val isAcked = r.acknowledged || (existing?.acknowledged == true)
+                    val ackedAt = r.acknowledgedAt ?: existing?.acknowledgedAt
+                    val remCount = maxOf(r.reminderCount, existing?.reminderCount ?: 0)
+                    val nextRemAt = if (remCount > r.reminderCount && existing != null) {
+                        existing.nextReminderAt
+                    } else {
+                        r.nextReminderAt
+                    }
+                    RecipientReminderEntity(
+                        id = r.id,
+                        letterId = r.letterId,
+                        letterNumber = r.letterNumber,
+                        letterTitle = r.letterTitle,
+                        recipientName = r.recipientName,
+                        recipientRoleOrClass = r.recipientRoleOrClass,
+                        recipientContact = r.recipientContact,
+                        acknowledged = isAcked,
+                        acknowledgedAt = ackedAt,
+                        nextReminderAt = nextRemAt,
+                        reminderCount = remCount,
+                        dueDateMillis = r.dueDateMillis
+                    )
+                }
+                dao.upsertRecipientReminders(remEntities)
+            }
+
+            // Update settings & custom limits
             remote.settings["loadingText"]?.let { prefs.setLoadingText(it) }
             remote.settings["menuAccess"]?.let { prefs.setMenuAccessJson(it) }
+            remote.settings["customMuhafadzohLimits"]?.let { prefs.setCustomMuhafadzohLimitsJson(it) }
+            remote.settings["customTaftisyCurriculum"]?.let { prefs.setCustomTaftisyCurriculumJson(it) }
+
+            // Merge operational schedules, examiner assignments, attendance & juknis PDFs
+            val currentPrefs = prefs.prefsFlow.first()
+            val remainingPending = dao.getPendingSyncOnce()
+            val pendingActions = remainingPending.map { it.action }.toSet()
+
+            if (remote.jadwalUjian.isNotEmpty() || !pendingActions.any { it.contains("JadwalUjian") }) {
+                if (remote.jadwalUjian.isNotEmpty()) {
+                    prefs.setExamSchedulesJson(OperationalAnalyticsEngine.encodeSchedules(remote.jadwalUjian))
+                }
+            }
+            if (remote.petugasUjian.isNotEmpty() || !pendingActions.any { it.contains("PetugasUjian") }) {
+                if (remote.petugasUjian.isNotEmpty()) {
+                    prefs.setExaminerAssignmentsJson(OperationalAnalyticsEngine.encodeAssignments(remote.petugasUjian))
+                }
+            }
+            if (remote.absensiPetugas.isNotEmpty() || !pendingActions.any { it.contains("AbsensiPetugas") }) {
+                if (remote.absensiPetugas.isNotEmpty()) {
+                    prefs.setOfficerAttendanceJson(OperationalAnalyticsEngine.encodeAttendanceRecords(remote.absensiPetugas))
+                }
+            }
+            if (remote.juknisList.isNotEmpty()) {
+                val localJuknisMap = OperationalAnalyticsEngine.parseJuknisDocuments(currentPrefs.juknisDocumentsJson)
+                    .associateBy { it.id }
+                val mergedJuknis = remote.juknisList.map { remoteDoc ->
+                    val existingLocal = localJuknisMap[remoteDoc.id]
+                    val validLocalPath = existingLocal?.localPdfPath?.takeIf {
+                        it.isNotBlank() && File(it).exists()
+                    }.orEmpty()
+                    remoteDoc.copy(localPdfPath = validLocalPath)
+                }
+                prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(mergedJuknis))
+            }
+
             prefs.setLastSyncMillis(System.currentTimeMillis())
 
             val hasRemoteChanges = (remote.students.size != prevStudentsCount && prevStudentsCount > 0) ||
-                scoreChangesCount > 0 || newFeedCount > 0
+                scoreChangesCount > 0 || newFeedCount > 0 || newSuratCount > 0
 
             if (triggerNotification && hasRemoteChanges) {
                 val summaryParts = mutableListOf<String>()
                 if (scoreChangesCount > 0) summaryParts.add("$scoreChangesCount nilai diperbarui")
                 if (newFeedCount > 0) summaryParts.add("$newFeedCount informasi baru di Feed")
+                if (newSuratCount > 0) summaryParts.add("$newSuratCount arsip surat baru")
                 if (remote.students.size != prevStudentsCount && prevStudentsCount > 0) {
                     summaryParts.add("data santri (${remote.students.size}) disinkronkan")
                 }
@@ -295,7 +465,8 @@ class PumpaktabRepository(private val context: Context) {
         if (decrypted.isEmpty()) {
             return Result.failure(IllegalStateException("Data password belum tersinkron dari server. Hubungkan internet lalu Segarkan."))
         }
-        if (decrypted != passwordInput) {
+        val matches = decrypted == passwordInput || decrypted == SecurityManager.sha256(passwordInput)
+        if (!matches) {
             return Result.failure(IllegalArgumentException("Password yang dimasukkan salah!"))
         }
 
@@ -429,10 +600,32 @@ class PumpaktabRepository(private val context: Context) {
             put("accountKey", session.accountKey)
             put("displayName", cleanName)
             put("role", session.role)
+            if (resetPhoto) {
+                put("photoUrl", "")
+            } else if (!newPhotoPath.isNullOrBlank()) {
+                if (newPhotoPath.startsWith("http")) {
+                    put("photoUrl", newPhotoPath)
+                } else {
+                    put("localPhotoPath", newPhotoPath)
+                }
+            }
         }.toString()
         enqueueOrSend("updateProfile", payload, "Pembaruan profil $cleanName")
         notifyEvent("Profil Diperbarui", "$cleanName (${session.role})", "SYNC")
         return Result.success(updatedSession)
+    }
+
+    suspend fun updateUserProfilePhoto(
+        session: ActiveUserSession,
+        localPhotoPath: String,
+        resetPhoto: Boolean = false
+    ): Result<ActiveUserSession> {
+        return updateUserProfile(
+            session = session,
+            newDisplayName = session.displayName,
+            newPhotoPath = if (resetPhoto) null else localPhotoPath,
+            resetPhoto = resetPhoto
+        )
     }
 
     suspend fun saveMuhafadzohBulk(
@@ -561,7 +754,16 @@ class PumpaktabRepository(private val context: Context) {
             put("authorRole", authorRole)
             put("time", exactTime)
             put("text", text)
-            put("imageUrl", localImageUri ?: JSONObject.NULL)
+            if (!localImageUri.isNullOrBlank()) {
+                if (localImageUri.startsWith("http")) {
+                    put("imageUrl", localImageUri)
+                } else {
+                    put("imageUrl", JSONObject.NULL)
+                    put("localImagePath", localImageUri)
+                }
+            } else {
+                put("imageUrl", JSONObject.NULL)
+            }
             put("likes", JSONArray())
             put("comments", JSONArray())
         }.toString()
@@ -622,14 +824,37 @@ class PumpaktabRepository(private val context: Context) {
         if (recipients.isNotEmpty()) {
             dao.upsertRecipientReminders(recipients)
         }
+        val remArr = JSONArray().apply {
+            recipients.forEach { r ->
+                put(
+                    JSONObject().apply {
+                        put("id", r.id)
+                        put("recipientName", r.recipientName)
+                        put("recipientRoleOrClass", r.recipientRoleOrClass)
+                        put("recipientContact", r.recipientContact)
+                        put("acknowledged", r.acknowledged)
+                        put("acknowledgedAt", r.acknowledgedAt ?: 0L)
+                        put("nextReminderAt", r.nextReminderAt)
+                        put("reminderCount", r.reminderCount)
+                        put("dueDateMillis", r.dueDateMillis ?: 0L)
+                    }
+                )
+            }
+        }
         val payload = JSONObject().apply {
             put("id", letter.id)
             put("letterNumber", letter.letterNumber)
             put("title", letter.title)
             put("category", letter.category)
             put("direction", letter.direction)
+            put("sender", letter.sender)
             put("recipients", letter.recipientsSummary)
+            put("bodyContent", letter.bodyContent)
             put("status", letter.status)
+            put("dueDateMillis", letter.dueDateMillis)
+            put("reminderIntervalHours", letter.reminderIntervalHours)
+            put("createdAt", letter.createdAt)
+            put("reminders", remArr)
         }.toString()
         enqueueOrSend("saveSurat", payload, "Arsip Surat ${letter.letterNumber}")
 
@@ -641,11 +866,18 @@ class PumpaktabRepository(private val context: Context) {
     }
 
     suspend fun acknowledgeRecipient(reminder: RecipientReminderEntity) {
-        dao.acknowledgeRecipient(reminder.id, System.currentTimeMillis())
+        val ackAt = System.currentTimeMillis()
+        dao.acknowledgeRecipient(reminder.id, ackAt)
         val remaining = dao.countUnacknowledgedForLetter(reminder.letterId)
         if (remaining == 0) {
             dao.updateLetterStatus(reminder.letterId, "Selesai")
         }
+        val payload = JSONObject().apply {
+            put("reminderId", reminder.id)
+            put("letterId", reminder.letterId)
+            put("acknowledgedAt", ackAt)
+        }.toString()
+        enqueueOrSend("acknowledgeSuratReminder", payload, "Konfirmasi surat ${reminder.letterNumber}")
         notifyEvent(
             title = "Konfirmasi Penerima Surat",
             body = "${reminder.recipientName} telah mengonfirmasi surat ${reminder.letterNumber}.",
@@ -655,12 +887,19 @@ class PumpaktabRepository(private val context: Context) {
 
     suspend fun triggerManualReminder(reminder: RecipientReminderEntity) {
         val nextAt = System.currentTimeMillis() + (12 * 3600_000L)
+        val nextCount = reminder.reminderCount + 1
         dao.upsertRecipientReminder(
             reminder.copy(
-                reminderCount = reminder.reminderCount + 1,
+                reminderCount = nextCount,
                 nextReminderAt = nextAt
             )
         )
+        val payload = JSONObject().apply {
+            put("reminderId", reminder.id)
+            put("nextReminderAt", nextAt)
+            put("reminderCount", nextCount)
+        }.toString()
+        enqueueOrSend("updateSuratReminderCount", payload, "Pengingat surat ${reminder.letterNumber}")
         notifyEvent(
             title = "Pengingat Surat: ${reminder.letterNumber}",
             body = "Kepada ${reminder.recipientName} (${reminder.recipientRoleOrClass}): Mohon tindak lanjuti '${reminder.letterTitle}'.",
@@ -676,12 +915,19 @@ class PumpaktabRepository(private val context: Context) {
 
         dueList.forEach { reminder ->
             val nextAt = now + (24 * 3600_000L)
+            val nextCount = reminder.reminderCount + 1
             dao.upsertRecipientReminder(
                 reminder.copy(
-                    reminderCount = reminder.reminderCount + 1,
+                    reminderCount = nextCount,
                     nextReminderAt = nextAt
                 )
             )
+            val payload = JSONObject().apply {
+                put("reminderId", reminder.id)
+                put("nextReminderAt", nextAt)
+                put("reminderCount", nextCount)
+            }.toString()
+            enqueueOrSend("updateSuratReminderCount", payload, "Pengingat otomatis ${reminder.letterNumber}")
             notifyEvent(
                 title = "Pengingat Otomatis Dokumen (${reminder.letterNumber})",
                 body = "Penerima ${reminder.recipientName} belum mengonfirmasi surat '${reminder.letterTitle}'.",
@@ -734,9 +980,374 @@ class PumpaktabRepository(private val context: Context) {
         dao.markAllNotificationsRead()
     }
 
+    // --- Batasan Muhafadzoh & Taftisy ---
+
+    suspend fun saveMuhafadzohLimit(
+        tingkatan: String,
+        semester: String,
+        limit: CurriculumData.MemorizationLimit
+    ): Boolean {
+        val current = CurriculumData.mergeMuhafadzohLimits(prefs.prefsFlow.first().customMuhafadzohLimitsJson)
+            .mapValues { it.value.toMutableMap() }
+            .toMutableMap()
+        current.getOrPut(tingkatan.trim()) { mutableMapOf() }[semester.trim()] = limit
+        val encoded = CurriculumData.encodeMuhafadzohLimits(current.mapValues { it.value.toMap() })
+        prefs.setCustomMuhafadzohLimitsJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "customMuhafadzohLimits")
+            put("value", encoded)
+        }.toString()
+        return enqueueOrSend("saveSetting", payload, "Batasan Muhafadzoh $tingkatan Smt $semester")
+    }
+
+    suspend fun deleteMuhafadzohLimit(tingkatan: String, semester: String): Boolean {
+        val current = CurriculumData.mergeMuhafadzohLimits(prefs.prefsFlow.first().customMuhafadzohLimitsJson)
+            .mapValues { it.value.toMutableMap() }
+            .toMutableMap()
+        current[tingkatan]?.remove(semester)
+        if (current[tingkatan]?.isEmpty() == true) current.remove(tingkatan)
+        val encoded = CurriculumData.encodeMuhafadzohLimits(current.mapValues { it.value.toMap() })
+        prefs.setCustomMuhafadzohLimitsJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "customMuhafadzohLimits")
+            put("value", encoded)
+        }.toString()
+        return enqueueOrSend("saveSetting", payload, "Hapus Batasan Muhafadzoh $tingkatan Smt $semester")
+    }
+
+    suspend fun resetMuhafadzohLimits(): Boolean {
+        prefs.setCustomMuhafadzohLimitsJson("")
+        val payload = JSONObject().apply {
+            put("key", "customMuhafadzohLimits")
+            put("value", "{}")
+        }.toString()
+        return enqueueOrSend("saveSetting", payload, "Reset Batasan Muhafadzoh ke Default")
+    }
+
+    suspend fun saveTaftisyCurriculum(angkatan: String, books: List<String>): Boolean {
+        val current = CurriculumData.mergeTaftisyCurriculum(prefs.prefsFlow.first().customTaftisyCurriculumJson)
+            .toMutableMap()
+        current[angkatan.trim()] = books.map { it.trim() }.filter { it.isNotEmpty() }
+        val encoded = CurriculumData.encodeTaftisyCurriculum(current)
+        prefs.setCustomTaftisyCurriculumJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "customTaftisyCurriculum")
+            put("value", encoded)
+        }.toString()
+        return enqueueOrSend("saveSetting", payload, "Batasan Taftisy Angkatan $angkatan")
+    }
+
+    suspend fun deleteTaftisyCurriculum(angkatan: String): Boolean {
+        val current = CurriculumData.mergeTaftisyCurriculum(prefs.prefsFlow.first().customTaftisyCurriculumJson)
+            .toMutableMap()
+        current.remove(angkatan)
+        val encoded = CurriculumData.encodeTaftisyCurriculum(current)
+        prefs.setCustomTaftisyCurriculumJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "customMuhafadzohLimits") // keep separate key below
+        }.let {
+            JSONObject().apply {
+                put("key", "customTaftisyCurriculum")
+                put("value", encoded)
+            }.toString()
+        }
+        return enqueueOrSend("saveSetting", payload, "Hapus Batasan Taftisy $angkatan")
+    }
+
+    suspend fun resetTaftisyCurriculum(): Boolean {
+        prefs.setCustomTaftisyCurriculumJson("")
+        val payload = JSONObject().apply {
+            put("key", "customTaftisyCurriculum")
+            put("value", "{}")
+        }.toString()
+        return enqueueOrSend("saveSetting", payload, "Reset Batasan Taftisy ke Default")
+    }
+
+    // --- Jadwal Ujian ---
+
+    suspend fun saveExamSchedule(item: ExamScheduleItem): Boolean {
+        val current = OperationalAnalyticsEngine.parseSchedules(prefs.prefsFlow.first().examSchedulesJson)
+            .filterNot { it.id == item.id } + item
+        val sorted = current.sortedByDescending { it.updatedAt }
+        prefs.setExamSchedulesJson(OperationalAnalyticsEngine.encodeSchedules(sorted))
+        val payload = JSONObject().apply {
+            put("id", item.id)
+            put("phase", item.phase)
+            put("examType", item.examType)
+            put("title", item.title)
+            put("dayName", item.dayName)
+            put("dateText", item.dateText)
+            put("startTime", item.startTime)
+            put("endTime", item.endTime)
+            put("location", item.location)
+            put("targetGroup", item.targetGroup)
+            put("notes", item.notes)
+            put("updatedAt", item.updatedAt)
+        }.toString()
+        return enqueueOrSend("saveJadwalUjian", payload, "Jadwal ${item.title}")
+    }
+
+    suspend fun deleteExamSchedule(id: String): Boolean {
+        val current = OperationalAnalyticsEngine.parseSchedules(prefs.prefsFlow.first().examSchedulesJson)
+            .filterNot { it.id == id }
+        prefs.setExamSchedulesJson(OperationalAnalyticsEngine.encodeSchedules(current))
+        val payload = JSONObject().apply { put("id", id) }.toString()
+        return enqueueOrSend("deleteJadwalUjian", payload, "Hapus jadwal $id")
+    }
+
+    // --- Penugasan Penyimak / Korektor / Badal ---
+
+    suspend fun saveExaminerAssignment(item: ExaminerAssignment): Boolean {
+        val current = OperationalAnalyticsEngine.parseAssignments(prefs.prefsFlow.first().examinerAssignmentsJson)
+            .filterNot { it.id == item.id } + item
+        val sorted = current.sortedByDescending { it.updatedAt }
+        prefs.setExaminerAssignmentsJson(OperationalAnalyticsEngine.encodeAssignments(sorted))
+        val payload = JSONObject().apply {
+            put("id", item.id)
+            put("officerName", item.officerName)
+            put("dutyRole", item.dutyRole)
+            put("phase", item.phase)
+            put("examType", item.examType)
+            put("classOrRegu", item.classOrRegu)
+            put("gender", item.gender)
+            put("dayName", item.dayName)
+            put("dateText", item.dateText)
+            put("timeRange", item.timeRange)
+            put("location", item.location)
+            put("replacingOfficer", item.replacingOfficer)
+            put("notes", item.notes)
+            put("updatedAt", item.updatedAt)
+        }.toString()
+        return enqueueOrSend("savePetugasUjian", payload, "Tugas ${item.dutyRole} ${item.officerName}")
+    }
+
+    suspend fun deleteExaminerAssignment(id: String): Boolean {
+        val current = OperationalAnalyticsEngine.parseAssignments(prefs.prefsFlow.first().examinerAssignmentsJson)
+            .filterNot { it.id == id }
+        prefs.setExaminerAssignmentsJson(OperationalAnalyticsEngine.encodeAssignments(current))
+        val payload = JSONObject().apply { put("id", id) }.toString()
+        return enqueueOrSend("deletePetugasUjian", payload, "Hapus petugas $id")
+    }
+
+    // --- Absensi Kehadiran Petugas ---
+
+    suspend fun saveOfficerAttendance(record: OfficerAttendanceRecord): Boolean {
+        val current = OperationalAnalyticsEngine.parseAttendanceRecords(prefs.prefsFlow.first().officerAttendanceJson)
+            .filterNot {
+                it.id == record.id ||
+                    (it.assignmentId.isNotBlank() && it.assignmentId == record.assignmentId && it.sessionDate == record.sessionDate)
+            } + record
+        val sorted = current.sortedByDescending { it.recordedAt }
+        prefs.setOfficerAttendanceJson(OperationalAnalyticsEngine.encodeAttendanceRecords(sorted))
+        val payload = JSONObject().apply {
+            put("id", record.id)
+            put("assignmentId", record.assignmentId)
+            put("officerName", record.officerName)
+            put("dutyRole", record.dutyRole)
+            put("phase", record.phase)
+            put("classOrRegu", record.classOrRegu)
+            put("sessionDate", record.sessionDate)
+            put("dayName", record.dayName)
+            put("timeRange", record.timeRange)
+            put("status", record.status)
+            put("substituteName", record.substituteName)
+            put("notes", record.notes)
+            put("recordedBy", record.recordedBy)
+            put("recordedAt", record.recordedAt)
+        }.toString()
+        return enqueueOrSend("saveAbsensiPetugas", payload, "Absensi ${record.officerName} (${record.status})")
+    }
+
+    suspend fun markAllOfficersPresent(
+        assignments: List<ExaminerAssignment>,
+        sessionDate: String,
+        recordedBy: String
+    ): Boolean {
+        if (assignments.isEmpty()) return true
+        val now = System.currentTimeMillis()
+        val newRecords = assignments.map { a ->
+            val stableId = "abs_${a.id}_${sessionDate.replace(Regex("[^A-Za-z0-9]"), "_")}"
+            OfficerAttendanceRecord(
+                id = stableId,
+                assignmentId = a.id,
+                officerName = a.officerName,
+                dutyRole = a.dutyRole,
+                phase = a.phase,
+                classOrRegu = a.classOrRegu,
+                sessionDate = sessionDate,
+                dayName = a.dayName,
+                timeRange = a.timeRange,
+                status = "Hadir",
+                substituteName = "",
+                notes = "",
+                recordedBy = recordedBy,
+                recordedAt = now
+            )
+        }
+        val replacedKeys = newRecords.map { "${it.assignmentId}::${it.sessionDate}" }.toSet()
+        val existing = OperationalAnalyticsEngine.parseAttendanceRecords(prefs.prefsFlow.first().officerAttendanceJson)
+            .filterNot { "${it.assignmentId}::${it.sessionDate}" in replacedKeys }
+        val merged = (existing + newRecords).sortedByDescending { it.recordedAt }
+        prefs.setOfficerAttendanceJson(OperationalAnalyticsEngine.encodeAttendanceRecords(merged))
+
+        val payloadArr = JSONArray().apply {
+            newRecords.forEach { r ->
+                put(JSONObject().apply {
+                    put("id", r.id)
+                    put("assignmentId", r.assignmentId)
+                    put("officerName", r.officerName)
+                    put("dutyRole", r.dutyRole)
+                    put("phase", r.phase)
+                    put("classOrRegu", r.classOrRegu)
+                    put("sessionDate", r.sessionDate)
+                    put("dayName", r.dayName)
+                    put("timeRange", r.timeRange)
+                    put("status", r.status)
+                    put("substituteName", r.substituteName)
+                    put("notes", r.notes)
+                    put("recordedBy", r.recordedBy)
+                    put("recordedAt", r.recordedAt)
+                })
+            }
+        }
+        return enqueueOrSend("saveAbsensiPetugas", payloadArr.toString(), "Absensi massal ${newRecords.size} petugas")
+    }
+
+    // --- Juknis / Teknis PDF ---
+
+    suspend fun saveJuknisDocument(doc: JuknisDocument): Boolean {
+        val current = OperationalAnalyticsEngine.parseJuknisDocuments(prefs.prefsFlow.first().juknisDocumentsJson)
+            .filterNot { it.id == doc.id } + doc
+        val sorted = current.sortedByDescending { it.uploadedAt }
+        prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(sorted))
+
+        val payload = JSONObject().apply {
+            put("id", doc.id)
+            put("title", doc.title)
+            put("category", doc.category)
+            put("phase", doc.phase)
+            put("description", doc.description)
+            put("fileName", doc.fileName)
+            put("fileSizeBytes", doc.fileSizeBytes)
+            put("pageCount", doc.pageCount)
+            put("driveUrl", doc.driveUrl)
+            if (doc.localPdfPath.isNotBlank() && doc.driveUrl.isBlank()) {
+                put("localPdfPath", doc.localPdfPath)
+            }
+            put("uploadedBy", doc.uploadedBy)
+            put("uploadedAt", doc.uploadedAt)
+        }.toString()
+        return enqueueOrSend("saveJuknisDokumen", payload, "Upload Juknis ${doc.title}")
+    }
+
+    suspend fun deleteJuknisDocument(doc: JuknisDocument): Boolean {
+        if (doc.localPdfPath.isNotBlank()) {
+            runCatching { File(doc.localPdfPath).delete() }
+        }
+        val current = OperationalAnalyticsEngine.parseJuknisDocuments(prefs.prefsFlow.first().juknisDocumentsJson)
+            .filterNot { it.id == doc.id }
+        prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(current))
+        val payload = JSONObject().apply { put("id", doc.id) }.toString()
+        return enqueueOrSend("deleteJuknisDokumen", payload, "Hapus Juknis ${doc.title}")
+    }
+
+    suspend fun ensureJuknisLocalFile(doc: JuknisDocument): Result<File> {
+        if (doc.localPdfPath.isNotBlank() && File(doc.localPdfPath).exists()) {
+            return Result.success(File(doc.localPdfPath))
+        }
+        if (doc.driveUrl.isBlank()) {
+            return Result.failure(IllegalStateException("File PDF belum tersedia di perangkat maupun Google Drive."))
+        }
+        val dir = PdfService.getJuknisDir(appContext)
+        val safeName = doc.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "${doc.id}.pdf" }
+        val destFile = File(dir, "dl_${doc.id}_$safeName")
+        val downloadRes = AppsScriptClient.downloadFileToPath(doc.driveUrl, destFile)
+        downloadRes.onSuccess { file ->
+            val pages = PdfService.countPdfPages(file)
+            val updated = doc.copy(
+                localPdfPath = file.absolutePath,
+                fileSizeBytes = file.length(),
+                pageCount = pages
+            )
+            val list = OperationalAnalyticsEngine.parseJuknisDocuments(prefs.prefsFlow.first().juknisDocumentsJson)
+                .map { if (it.id == doc.id) updated else it }
+            prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(list))
+        }
+        return downloadRes
+    }
+
+    private suspend fun sendActionWithMedia(action: String, payloadJson: String): Result<String> {
+        if (action == "saveFeedPost") {
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
+                ?: return AppsScriptClient.postAction(action, payloadJson)
+            val localPath = obj.optString("localImagePath", "")
+            if (localPath.isNotBlank() && File(localPath).exists()) {
+                val base64 = VisualAssetManager.encodeFileToBase64DataUri(localPath, 1080)
+                    ?: return Result.failure(IllegalStateException("Gagal mengonversi gambar Feed"))
+                val postId = obj.optString("id", System.currentTimeMillis().toString())
+                val uploadRes = AppsScriptClient.uploadImageToDrive(base64, "feed_${postId}.jpg")
+                if (uploadRes.isFailure) {
+                    return Result.failure(uploadRes.exceptionOrNull() ?: IllegalStateException("Upload foto Feed gagal"))
+                }
+                obj.put("imageUrl", uploadRes.getOrThrow())
+                obj.remove("localImagePath")
+                return AppsScriptClient.postAction(action, obj.toString())
+            } else if (obj.has("localImagePath")) {
+                obj.remove("localImagePath")
+                return AppsScriptClient.postAction(action, obj.toString())
+            }
+        } else if (action == "updateProfile") {
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
+                ?: return AppsScriptClient.postAction(action, payloadJson)
+            val localPath = obj.optString("localPhotoPath", "")
+            if (localPath.isNotBlank() && File(localPath).exists()) {
+                val base64 = VisualAssetManager.encodeFileToBase64DataUri(localPath, 720)
+                    ?: return Result.failure(IllegalStateException("Gagal mengonversi foto profil"))
+                val key = obj.optString("accountKey", "user").replace(Regex("[^A-Za-z0-9_]"), "_")
+                val uploadRes = AppsScriptClient.uploadImageToDrive(base64, "profile_${key}_${System.currentTimeMillis()}.jpg")
+                if (uploadRes.isFailure) {
+                    return Result.failure(uploadRes.exceptionOrNull() ?: IllegalStateException("Upload foto profil gagal"))
+                }
+                obj.put("photoUrl", uploadRes.getOrThrow())
+                obj.remove("localPhotoPath")
+                return AppsScriptClient.postAction(action, obj.toString())
+            } else if (obj.has("localPhotoPath")) {
+                obj.remove("localPhotoPath")
+                return AppsScriptClient.postAction(action, obj.toString())
+            }
+        } else if (action == "saveJuknisDokumen") {
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
+                ?: return AppsScriptClient.postAction(action, payloadJson)
+            val localPath = obj.optString("localPdfPath", "")
+            if (localPath.isNotBlank() && File(localPath).exists() && obj.optString("driveUrl", "").isBlank()) {
+                val base64 = PdfService.encodePdfToBase64DataUri(localPath)
+                    ?: return Result.failure(IllegalStateException("Ukuran PDF terlalu besar untuk Google Drive Apps Script (maks 10 MB)."))
+                val fileName = obj.optString("fileName", "juknis_${System.currentTimeMillis()}.pdf")
+                val uploadRes = AppsScriptClient.uploadFileToDrive(base64, fileName)
+                if (uploadRes.isFailure) {
+                    return Result.failure(uploadRes.exceptionOrNull() ?: IllegalStateException("Upload PDF Juknis gagal"))
+                }
+                val driveUrl = uploadRes.getOrThrow()
+                obj.put("driveUrl", driveUrl)
+                obj.remove("localPdfPath")
+                val docId = obj.optString("id", "")
+                if (docId.isNotBlank()) {
+                    val curList = OperationalAnalyticsEngine.parseJuknisDocuments(prefs.prefsFlow.first().juknisDocumentsJson)
+                    val updatedList = curList.map { if (it.id == docId) it.copy(driveUrl = driveUrl) else it }
+                    prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(updatedList))
+                }
+                return AppsScriptClient.postAction(action, obj.toString())
+            } else if (obj.has("localPdfPath")) {
+                obj.remove("localPdfPath")
+                return AppsScriptClient.postAction(action, obj.toString())
+            }
+        }
+        return AppsScriptClient.postAction(action, payloadJson)
+    }
+
     private suspend fun enqueueOrSend(action: String, payloadJson: String, description: String): Boolean {
         if (networkMonitor.checkCurrentConnectivity()) {
-            val res = AppsScriptClient.postAction(action, payloadJson)
+            val res = sendActionWithMedia(action, payloadJson)
             if (res.isSuccess) return true
         }
         dao.enqueuePendingSync(

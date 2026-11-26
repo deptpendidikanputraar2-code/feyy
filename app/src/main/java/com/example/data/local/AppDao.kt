@@ -77,8 +77,14 @@ interface AppDao {
     @Query("SELECT * FROM letter_archive ORDER BY createdAt DESC")
     fun observeLetterArchives(): Flow<List<LetterArchiveEntity>>
 
+    @Query("SELECT * FROM letter_archive")
+    suspend fun getAllLetterArchivesOnce(): List<LetterArchiveEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLetterArchive(item: LetterArchiveEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLetterArchives(items: List<LetterArchiveEntity>)
 
     @Query("UPDATE letter_archive SET status = :status WHERE id = :id")
     suspend fun updateLetterStatus(id: String, status: String)
@@ -86,6 +92,9 @@ interface AppDao {
     // Recipient Reminders
     @Query("SELECT * FROM recipient_reminders ORDER BY acknowledged ASC, nextReminderAt ASC")
     fun observeRecipientReminders(): Flow<List<RecipientReminderEntity>>
+
+    @Query("SELECT * FROM recipient_reminders")
+    suspend fun getAllRecipientRemindersOnce(): List<RecipientReminderEntity>
 
     @Query("SELECT * FROM recipient_reminders WHERE acknowledged = 0 AND nextReminderAt <= :nowMillis")
     suspend fun getDueRecipientReminders(nowMillis: Long): List<RecipientReminderEntity>

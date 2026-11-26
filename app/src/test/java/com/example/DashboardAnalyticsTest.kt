@@ -6,9 +6,13 @@ import com.example.domain.CurriculumData
 import com.example.domain.DashboardAnalyticsEngine
 import com.example.domain.ExamKind
 import com.example.domain.ExamScoreValue
+import com.example.domain.ExaminerAssignment
+import com.example.domain.OfficerAttendanceRecord
+import com.example.domain.OperationalAnalyticsEngine
 import com.example.domain.RemidiDashboardFilter
 import com.example.domain.StudentItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -216,5 +220,111 @@ class DashboardAnalyticsTest {
         assertEquals("Putra/Putri", angkatan2.worstGenderLabel)
         assertEquals("Putra/Putri", angkatan2.bestClass?.bestGenderLabel)
         assertEquals("Putra/Putri", angkatan2.worstClass?.worstGenderLabel)
+    }
+
+    @Test
+    fun `sha256 hash matches deterministically for synced user verification`() {
+        val hash1 = SecurityManager.sha256("rahasia123")
+        val hash2 = SecurityManager.sha256("rahasia123")
+        val otherHash = SecurityManager.sha256("berbeda456")
+        assertEquals(64, hash1.length)
+        assertEquals(hash1, hash2)
+        assertNotEquals(hash1, otherHash)
+    }
+
+    @Test
+    fun `custom taftisy curriculum overrides affect dashboard graduation calculation`() {
+        val customCurriculum = mapOf("7" to listOf("Alfiyah Ibnu Malik", "Fathul Mu'in"))
+        val students = listOf(
+            StudentItem("101", "Zaid", "7A", "7", "Putra"),
+            StudentItem("102", "Umar", "7A", "7", "Putra")
+        )
+        val checks = mapOf(
+            "utama" to mapOf(
+                "101" to mapOf("Alfiyah Ibnu Malik" to true, "Fathul Mu'in" to true),
+                "102" to mapOf("Alfiyah Ibnu Malik" to true, "Fathul Mu'in" to false)
+            )
+        )
+
+        val result = DashboardAnalyticsEngine.compute(
+            students = students,
+            scoresMap = emptyMap(),
+            checksMap = checks,
+            examKind = ExamKind.UTAMA_TAFTISY,
+            genderFilter = "Putra",
+            classFilter = "Semua Kelas",
+            taftisyCurriculum = customCurriculum
+        )
+
+        assertEquals(2, result.totalStudents)
+        assertEquals(1, result.tam)
+        assertEquals(1, result.naqish)
+        assertEquals(50, result.successRate)
+    }
+
+    @Test
+    fun `attendance recap aggregates hadir izin sakit alpha and badal substitutions accurately`() {
+        val assignments = listOf(
+            ExaminerAssignment(
+                id = "a1",
+                officerName = "Ustadz Amir",
+                dutyRole = "Penyimak",
+                phase = "utama",
+                examType = "Muhafadzoh",
+                classOrRegu = "Kelas 1A / Regu 1",
+                gender = "Putra",
+                dayName = "Senin",
+                dateText = "26 Nov 2026",
+                timeRange = "08:00 - 10:00",
+                location = "Aula 1"
+            ),
+            ExaminerAssignment(
+                id = "a2",
+                officerName = "Ustadz Hasan",
+                dutyRole = "Korektor",
+                phase = "utama",
+                examType = "Taftisy",
+                classOrRegu = "Kelas 2A",
+                gender = "Putra",
+                dayName = "Selasa",
+                dateText = "27 Nov 2026",
+                timeRange = "08:00 - 10:00",
+                location = "Ruang 2"
+            )
+        )
+        val records = listOf(
+            OfficerAttendanceRecord(
+                id = "r1", assignmentId = "a1", officerName = "Ustadz Amir", dutyRole = "Penyimak",
+                phase = "utama", classOrRegu = "Kelas 1A / Regu 1", sessionDate = "26 Nov 2026",
+                dayName = "Senin", timeRange = "08:00 - 10:00", status = "Hadir"
+            ),
+            OfficerAttendanceRecord(
+                id = "r2", assignmentId = "a1", officerName = "Ustadz Amir", dutyRole = "Penyimak",
+                phase = "utama", classOrRegu = "Kelas 1A / Regu 1", sessionDate = "27 Nov 2026",
+                dayName = "Selasa", timeRange = "08:00 - 10:00", status = "Badal",
+                substituteName = "Ustadz Bilal"
+            ),
+            OfficerAttendanceRecord(
+                id = "r3", assignmentId = "a2", officerName = "Ustadz Hasan", dutyRole = "Korektor",
+                phase = "utama", classOrRegu = "Kelas 2A", sessionDate = "27 Nov 2026",
+                dayName = "Selasa", timeRange = "08:00 - 10:00", status = "Izin"
+            )
+        )
+
+        val recaps = OperationalAnalyticsEngine.computeAttendanceRecaps(assignments, records)
+        val amir = recaps.first { it.officerName == "Ustadz Amir" }
+        assertEquals(1, amir.hadirCount)
+        assertEquals(1, amir.replacedByBadalCount)
+        assertEquals(2, amir.totalSessions)
+        assertEquals(50, amir.attendanceRatePercent)
+
+        val hasan = recaps.first { it.officerName == "Ustadz Hasan" }
+        assertEquals(0, hasan.hadirCount)
+        assertEquals(1, hasan.izinCount)
+        assertEquals(0, hasan.attendanceRatePercent)
+
+        val bilal = recaps.first { it.officerName == "Ustadz Bilal" }
+        assertEquals(1, bilal.servedAsBadalCount)
+        assertTrue(bilal.dutyRoles.contains("Badal"))
     }
 }

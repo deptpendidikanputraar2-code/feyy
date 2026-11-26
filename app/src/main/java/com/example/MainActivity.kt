@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.EventNote
 import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
@@ -94,6 +95,7 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.DataSantriScreen
 import com.example.ui.screens.FeedAndNotificationsScreen
 import com.example.ui.screens.LoginScreen
+import com.example.ui.screens.OperasionalScreen
 import com.example.ui.screens.PenilaianScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.LocalPumpaktabColors
@@ -125,6 +127,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
     val pendingSyncList by viewModel.pendingSyncList.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val currentUserPhotoPath by viewModel.currentUserPhotoPath.collectAsStateWithLifecycle()
+    val userPhotosMap by viewModel.userPhotosMap.collectAsStateWithLifecycle()
     val authError by viewModel.authError.collectAsStateWithLifecycle()
     val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
     val students by viewModel.students.collectAsStateWithLifecycle()
@@ -138,6 +141,12 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
     val notifications by viewModel.notifications.collectAsStateWithLifecycle()
     val unreadCount by viewModel.unreadNotificationCount.collectAsStateWithLifecycle()
     val menuAccess by viewModel.menuAccess.collectAsStateWithLifecycle()
+    val muhafadzohLimits by viewModel.muhafadzohLimits.collectAsStateWithLifecycle()
+    val taftisyCurriculum by viewModel.taftisyCurriculum.collectAsStateWithLifecycle()
+    val examSchedules by viewModel.examSchedules.collectAsStateWithLifecycle()
+    val examinerAssignments by viewModel.examinerAssignments.collectAsStateWithLifecycle()
+    val officerAttendance by viewModel.officerAttendance.collectAsStateWithLifecycle()
+    val juknisDocuments by viewModel.juknisDocuments.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -167,6 +176,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                 LoginScreen(
                     feedPosts = feedPosts,
                     userAccounts = userAccounts,
+                    userPhotosMap = userPhotosMap,
                     isOnline = isOnline,
                     isSyncing = isSyncing,
                     pendingCount = pendingSyncList.size,
@@ -194,6 +204,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                     NavTabItem("dash", "Dash", Icons.Default.Analytics),
                     NavTabItem("nilai", "Nilai", Icons.Default.EditNote),
                     NavTabItem("data", "Data", Icons.Default.TableView),
+                    NavTabItem("agenda", "Agenda", Icons.Default.EventNote),
                     NavTabItem("surat", "Surat", Icons.Default.MailOutline),
                     NavTabItem("feed", "Feed", Icons.Default.Campaign),
                     NavTabItem("set", "Set", Icons.Default.Settings)
@@ -201,8 +212,12 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
             }
             val allowedIds = menuAccess[session.role] ?: CurriculumData.DEFAULT_MENU_ACCESS[session.role] ?: listOf("dash")
             val visibleNav = remember(allowedIds) { allNav.filter { allowedIds.contains(it.id) } }
+            val bottomNavItems = remember(visibleNav) {
+                if (visibleNav.size > 6) visibleNav.filterNot { it.id == "set" } else visibleNav
+            }
 
             var activeTab by rememberSaveable { mutableStateOf(visibleNav.firstOrNull()?.id ?: "dash") }
+            var operasionalInitialSubTab by rememberSaveable { mutableStateOf(0) }
             LaunchedEffect(visibleNav) {
                 if (visibleNav.none { it.id == activeTab }) {
                     activeTab = visibleNav.firstOrNull()?.id ?: "dash"
@@ -295,6 +310,18 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                             Icon(Icons.Default.Notifications, contentDescription = "Notifikasi")
                                         }
                                     }
+                                    if (!useNavRail && visibleNav.size > 6 && allowedIds.contains("set")) {
+                                        IconButton(
+                                            onClick = { activeTab = "set" },
+                                            modifier = Modifier.testTag("top_settings_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Settings,
+                                                contentDescription = "Pengaturan",
+                                                tint = if (activeTab == "set") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
                                     IconButton(
                                         onClick = { viewModel.signOut() },
                                         modifier = Modifier.testTag("top_logout_button")
@@ -306,13 +333,13 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                         }
                     },
                     bottomBar = {
-                        if (!useNavRail && visibleNav.isNotEmpty()) {
+                        if (!useNavRail && bottomNavItems.isNotEmpty()) {
                             NavigationBar(
                                 modifier = Modifier.navigationBarsPadding(),
                                 containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
                                 tonalElevation = 8.dp
                             ) {
-                                visibleNav.forEach { item ->
+                                bottomNavItems.forEach { item ->
                                     NavigationBarItem(
                                         selected = activeTab == item.id,
                                         onClick = { activeTab = item.id },
@@ -325,7 +352,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                                 Icon(item.icon, contentDescription = item.label)
                                             }
                                         },
-                                        label = { Text(item.label, style = MaterialTheme.typography.labelSmall) },
+                                        label = { Text(item.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                                         modifier = Modifier.testTag("nav_tab_${item.id}")
                                     )
                                 }
@@ -366,12 +393,20 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                 "dash" -> DashboardScreen(
                                     students = students,
                                     scoresMap = scoresMap,
-                                    checksMap = checksMap
+                                    checksMap = checksMap,
+                                    taftisyCurriculum = taftisyCurriculum
                                 )
                                 "nilai" -> PenilaianScreen(
                                     students = students,
                                     scoresMap = scoresMap,
                                     checksMap = checksMap,
+                                    muhafadzohLimits = muhafadzohLimits,
+                                    taftisyCurriculum = taftisyCurriculum,
+                                    canEditLimits = session.role in listOf("Admin", "Panitia") && allowedIds.contains("agenda"),
+                                    onOpenEditLimits = {
+                                        operasionalInitialSubTab = 4
+                                        activeTab = "agenda"
+                                    },
                                     onUpdateScore = viewModel::updateDraftScore,
                                     onUpdateCheck = viewModel::updateDraftCheck,
                                     onMarkAllTam = viewModel::markAllChecksTam,
@@ -382,8 +417,35 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                     students = students,
                                     scoresMap = scoresMap,
                                     checksMap = checksMap,
+                                    taftisyCurriculum = taftisyCurriculum,
                                     onExportDataPdf = viewModel::exportDataSantriPdf,
                                     onExportKartuPdf = viewModel::exportKartuPdf
+                                )
+                                "agenda" -> OperasionalScreen(
+                                    session = session,
+                                    initialSubTab = operasionalInitialSubTab,
+                                    muhafadzohLimits = muhafadzohLimits,
+                                    taftisyCurriculum = taftisyCurriculum,
+                                    examSchedules = examSchedules,
+                                    examinerAssignments = examinerAssignments,
+                                    officerAttendance = officerAttendance,
+                                    juknisDocuments = juknisDocuments,
+                                    onSaveMuhafadzohLimit = viewModel::saveMuhafadzohLimit,
+                                    onDeleteMuhafadzohLimit = viewModel::deleteMuhafadzohLimit,
+                                    onResetMuhafadzohLimits = viewModel::resetMuhafadzohLimits,
+                                    onSaveTaftisyCurriculum = viewModel::saveTaftisyCurriculum,
+                                    onDeleteTaftisyCurriculum = viewModel::deleteTaftisyCurriculum,
+                                    onResetTaftisyCurriculum = viewModel::resetTaftisyCurriculum,
+                                    onSaveSchedule = viewModel::saveExamSchedule,
+                                    onDeleteSchedule = viewModel::deleteExamSchedule,
+                                    onSaveAssignment = viewModel::saveExaminerAssignment,
+                                    onDeleteAssignment = viewModel::deleteExaminerAssignment,
+                                    onRecordAttendance = viewModel::recordOfficerAttendance,
+                                    onMarkAllPresent = viewModel::markAllOfficersPresent,
+                                    onUploadJuknisPdf = viewModel::uploadJuknisPdf,
+                                    onDeleteJuknisDocument = viewModel::deleteJuknisDocument,
+                                    onOpenOrDownloadJuknis = viewModel::openOrDownloadJuknis,
+                                    onExportAttendanceRecapPdf = viewModel::exportAttendanceRecapPdf
                                 )
                                 "surat" -> CorrespondenceScreen(
                                     templates = letterTemplates,
@@ -398,6 +460,7 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                 "feed" -> FeedAndNotificationsScreen(
                                     session = session,
                                     currentUserPhotoPath = currentUserPhotoPath,
+                                    userPhotosMap = userPhotosMap,
                                     feedPosts = feedPosts,
                                     notifications = notifications,
                                     unreadCount = unreadCount,

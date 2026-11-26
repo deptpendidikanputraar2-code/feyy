@@ -440,6 +440,7 @@ fun SettingsScreen(
                                         "dash" -> "Dashboard"
                                         "nilai" -> "Penilaian"
                                         "data" -> "Data"
+                                        "agenda" -> "Agenda & Juknis"
                                         "surat" -> "Surat"
                                         "feed" -> "Berita"
                                         else -> "Pengaturan"
@@ -520,7 +521,7 @@ private fun VisualCustomizationRow(
     onPick: () -> Unit,
     onReset: () -> Unit
 ) {
-    val hasCustom = currentPath.isNotBlank() && File(currentPath).exists()
+    val hasCustom = currentPath.isNotBlank() && (currentPath.startsWith("http") || File(currentPath).exists())
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -540,8 +541,9 @@ private fun VisualCustomizationRow(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
             ) {
                 if (hasCustom) {
+                    val model: Any = if (currentPath.startsWith("http")) currentPath else File(currentPath)
                     AsyncImage(
-                        model = File(currentPath),
+                        model = model,
                         contentDescription = title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
