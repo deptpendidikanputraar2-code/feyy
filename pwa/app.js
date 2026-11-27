@@ -79,6 +79,7 @@
     muhafadzohLimits: null,
     taftisyCurriculum: null,
     signatureDataUrl: '',
+    biometricSupported: false,
     ui: {
       authMode: 'login',
       // Dashboard
@@ -224,14 +225,21 @@
     });
   }
 
+  let lastAutoSyncAt = 0;
   async function syncDatabase(silent = false) {
+    if (state.syncing) return;
     state.syncing = true;
     render();
     try {
-      await Api.flushOfflineQueue();
+      const flushRes = await Api.flushOfflineQueue();
+      if (flushRes.remaining > 0) {
+        if (!silent) showToast(`Masih ada ${flushRes.remaining} antrean offline belum terkirim. Data lokal dipertahankan.`);
+        return;
+      }
       const fresh = await Api.fetchDatabase();
       state.db = fresh;
       hydrateDerivedState();
+      lastAutoSyncAt = Date.now();
       state.lastSyncText = `Sinkron ${Api.formatTimeHms()}`;
       if (!silent) showToast('Database berhasil disinkronkan dari Google Sheets');
     } catch (err) {
@@ -256,6 +264,8 @@
     const profiles = state.db.userProfiles || [];
     const roleOptions = Api.ROLES;
     const logoSrc = state.visuals?.appLogo || './icon.svg';
+    const bioEnrolled = Api.getBiometricState();
+    const bioReady = Boolean(state.biometricSupported);
 
     return `
       <div class="login-wrap">
@@ -279,7 +289,7 @@
               ? `<form id="login-form" class="col" style="gap:10px;">
                   <div>
                     <label class="label">Pilih Role / Username Terdaftar</label>
-                    <input class="input" name="accountKey" list="known-accounts" placeholder="Admin / Panitia / username..." value="Admin" required />
+                    <input class="input" name="accountKey" list="known-accounts" placeholder="Admin / Panitia / username..." value="${esc(bioEnrolled?.accountKey || 'Admin')}" required />
                     <datalist id="known-accounts">
                       ${roleOptions.map((r) => `<option value="${esc(r)}"></option>`).join('')}
                       ${profiles.map((p) => `<option value="${esc(p.accountKey)}">${esc(p.displayName)} (${esc(p.role)})</option>`).join('')}
@@ -289,7 +299,20 @@
                     <label class="label">Kata Sandi</label>
                     <input class="input" type="password" name="password" placeholder="Default: 123" required />
                   </div>
+                  ${
+                    bioReady
+                      ? `<label class="row" style="font-size:12px;color:var(--muted);cursor:pointer;">
+                          <input type="checkbox" name="enableBiometric" ${bioEnrolled ? 'checked' : ''} />
+                          <span>Aktifkan Login Cepat Biometrik di perangkat ini</span>
+                        </label>`
+                      : ''
+                  }
                   <button type="submit" class="btn btn-primary" style="width:100%;">Masuk ke PUMPAKTAB</button>
+                  ${
+                    bioReady && bioEnrolled
+                      ? `<button type="button" class="btn btn-success" style="width:100%;" data-action="biometric-login">🔐 Login Cepat Biometrik: ${esc(bioEnrolled.displayName)} (${esc(bioEnrolled.role)})</button>`
+                      : ''
+                  }
                 </form>`
               : `<form id="register-form" class="col" style="gap:10px;">
                   <div>
@@ -310,17 +333,17 @@
                     <label class="label">Kata Sandi</label>
                     <input class="input" type="password" name="password" minlength="3" required />
                   </div>
+                  ${
+                    bioReady
+                      ? `<label class="row" style="font-size:12px;color:var(--muted);cursor:pointer;">
+                          <input type="checkbox" name="enableBiometric" checked />
+                          <span>Aktifkan Login Cepat Biometrik di perangkat ini</span>
+                        </label>`
+                      : ''
+                  }
                   <button type="submit" class="btn btn-primary" style="width:100%;">Daftar & Masuk</button>
                 </form>`
           }
-
-          <details style="font-size:12px;color:var(--muted);">
-            <summary style="cursor:pointer;font-weight:700;">Atur URL Backend Apps Script</summary>
-            <form id="login-api-form" class="col" style="margin-top:8px;">
-              <input class="input" name="apiUrl" value="${esc(Api.getApiUrl())}" required />
-              <button type="submit" class="btn btn-sm">Simpan & Sinkron</button>
-            </form>
-          </details>
         </div>
       </div>
     `;
@@ -427,13 +450,13 @@
   // -----------------------------------------------------------------------
   // MODALS HELPER
   // -----------------------------------------------------------------------
-  function openModal(title, bodyHtml) {
+  function openModal(title, bodyHtml, { wide = false } = {}) {
     closeModal();
     const wrap = document.createElement('div');
     wrap.id = 'app-modal-root';
     wrap.className = 'modal-backdrop';
     wrap.innerHTML = `
-      <div class="modal-card col" style="gap:12px;">
+      <div class="modal-card ${wide ? 'modal-card-wide' : ''} col" style="gap:12px;">
         <div class="row-between no-print">
           <h3 class="card-title">${esc(title)}</h3>
           <button class="btn btn-sm" id="modal-close-btn">✕</button>
@@ -442,6 +465,7 @@
       </div>
     `;
     document.body.appendChild(wrap);
+    document.body.classList.add('printing-modal');
     wrap.addEventListener('click', (e) => {
       if (e.target === wrap) closeModal();
     });
@@ -452,6 +476,402 @@
   function closeModal() {
     const el = document.getElementById('app-modal-root');
     if (el) el.remove();
+    document.body.classList.remove('printing-modal');
+  }
+
+  // -----------------------------------------------------------------------
+  // DETEKSI PEROLEHAN SANTRI DETAIL (FASE PRA, UTAMA & REMIDI — PARITY APK)
+  // -----------------------------------------------------------------------
+  function renderPhaseAchievementBlock({ phaseTitle, accentVar, scoreObj, checksObj, curriculum, treatEmptyAsGhoib, emptySubtitle = 'Belum dinilai' }) {
+    const bayanRaw = String(scoreObj?.bayan || '').trim().toUpperCase();
+    const scoreRaw = String(scoreObj?.score || '').trim();
+    const bayanFullLabel =
+      bayanRaw === 'J'
+        ? 'Jayyid (J)'
+        : bayanRaw === 'M'
+        ? 'Mutawasit (M)'
+        : bayanRaw === 'R'
+        ? "Rodi' (R)"
+        : bayanRaw === 'G'
+        ? 'Ghoib (G)'
+        : treatEmptyAsGhoib
+        ? 'Ghoib (Belum Ujian)'
+        : emptySubtitle;
+    const muhBadgeCls =
+      bayanRaw === 'J'
+        ? 'badge-success'
+        : bayanRaw === 'M'
+        ? 'badge-info'
+        : bayanRaw === 'R'
+        ? 'badge-secondary'
+        : bayanRaw === 'G' || treatEmptyAsGhoib
+        ? 'badge-danger'
+        : 'badge-info';
+
+    const checks = checksObj || {};
+    const hasChecks = Object.keys(checks).length > 0;
+    const checkedCount = curriculum.filter((b) => checks[b] === true).length;
+    const missingBooks = curriculum.filter((b) => checks[b] !== true);
+    const tafStatus = !hasChecks
+      ? treatEmptyAsGhoib
+        ? 'Ghoib'
+        : emptySubtitle
+      : curriculum.length && checkedCount === curriculum.length
+      ? 'Tam'
+      : `Naqish (${checkedCount}/${curriculum.length})`;
+    const tafBadgeCls =
+      tafStatus === 'Tam'
+        ? 'badge-success'
+        : tafStatus.startsWith('Naqish')
+        ? 'badge-warning'
+        : tafStatus === 'Ghoib'
+        ? 'badge-danger'
+        : 'badge-info';
+
+    return `
+      <div class="stat-tile col" style="gap:10px;border-color:color-mix(in srgb,${accentVar} 42%,transparent);">
+        <div style="font-weight:900;font-size:13px;color:${accentVar};">🎓 ${esc(phaseTitle)}</div>
+
+        <div class="card row-between" style="padding:10px 12px;">
+          <div>
+            <div style="font-size:11px;color:var(--muted);">Muhafadzoh</div>
+            <div style="font-weight:800;font-size:14px;">Hafalan: ${esc(bayanRaw === 'G' || !scoreRaw ? '-' : scoreRaw)}</div>
+          </div>
+          <span class="badge ${muhBadgeCls}" style="font-size:12px;padding:5px 10px;">${esc(bayanFullLabel)}</span>
+        </div>
+
+        <div class="card col" style="padding:10px 12px;gap:8px;">
+          <div class="row-between">
+            <div>
+              <div style="font-size:11px;color:var(--muted);">Taftisy Kitab</div>
+              <div style="font-weight:800;font-size:13px;">Tuntas: ${hasChecks ? checkedCount : 0} / ${curriculum.length} kitab</div>
+            </div>
+            <span class="badge ${tafBadgeCls}" style="font-size:12px;padding:5px 10px;">${esc(tafStatus)}</span>
+          </div>
+          ${
+            curriculum.length
+              ? `<div class="row" style="gap:6px;">
+                  ${curriculum
+                    .map((book) => {
+                      const ok = checks[book] === true;
+                      return `<span class="kitab-chip ${ok ? 'kitab-chip-ok' : 'kitab-chip-miss'}">${ok ? '✓' : '✕'} ${esc(book)}</span>`;
+                    })
+                    .join('')}
+                </div>`
+              : ''
+          }
+          ${
+            hasChecks && missingBooks.length
+              ? `<div style="font-size:11px;color:var(--danger);font-weight:700;">Kitab kurang: ${esc(missingBooks.join(', '))}</div>`
+              : ''
+          }
+        </div>
+      </div>`;
+  }
+
+  function openStudentAchievementDetail(student) {
+    if (!student) return;
+    const typeKey = Api.getStudentTypeKey(student, state.taftisyCurriculum);
+    const curriculum = state.taftisyCurriculum[typeKey] || [];
+    const accent = Api.distinctColorForKey(student.id || student.name);
+    const exam = state.db.examData || {};
+
+    const praScore = exam?.pra?.scores?.[student.id] || null;
+    const praChecks = exam?.pra?.checks?.[student.id] || {};
+    const utamaScore = exam?.utama?.scores?.[student.id] || null;
+    const utamaChecks = exam?.utama?.checks?.[student.id] || {};
+    const remidiScore = exam?.remidi?.scores?.[student.id] || null;
+    const remidiChecks = exam?.remidi?.checks?.[student.id] || {};
+
+    const needRemidiMuh = Api.isMuhafadzohRemidiParticipant(utamaScore?.bayan);
+    const needRemidiTaf = Api.isTaftisyRemidiParticipant(student, utamaChecks, state.taftisyCurriculum);
+    const isRemidiParticipant = needRemidiMuh || needRemidiTaf;
+    const hasRemidiData =
+      Boolean(remidiScore && (String(remidiScore.score || '').trim() || String(remidiScore.bayan || '').trim())) ||
+      Object.keys(remidiChecks).length > 0;
+
+    const remidiReasons = [];
+    if (needRemidiMuh) {
+      const b = String(utamaScore?.bayan || '').trim().toUpperCase();
+      remidiReasons.push(`Muhafadzoh Utama (${b === 'R' ? "Rodi'" : 'Ghoib'})`);
+    }
+    if (needRemidiTaf) {
+      const reason = !Object.keys(utamaChecks).length ? 'Ghoib' : 'Naqish';
+      remidiReasons.push(`Taftisy Utama (${reason})`);
+    }
+
+    const mergedRemidiChecks = { ...utamaChecks };
+    Object.keys(remidiChecks).forEach((k) => {
+      if (remidiChecks[k]) mergedRemidiChecks[k] = true;
+    });
+
+    const modal = openModal(
+      'Detail Perolehan Santri',
+      `
+      <div class="col" style="gap:12px;">
+        <div class="stat-tile row" style="gap:12px;border-color:${esc(accent)};background:color-mix(in srgb,${esc(accent)} 14%,transparent);">
+          <div class="avatar" style="width:46px;height:46px;font-size:15px;background:${esc(accent)};">${esc(Api.initialsOf(student.name))}</div>
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:900;font-size:16px;">${esc(student.name)}</div>
+            <div style="font-size:12px;color:var(--muted);">Kelas ${esc(student.classId)} • ${esc(student.gender)} • Tipe ${esc(typeKey)} • ID ${esc(student.id)}</div>
+          </div>
+        </div>
+
+        <div class="stat-tile col" style="gap:3px;border-color:${isRemidiParticipant ? 'var(--warning)' : 'var(--success)'};background:color-mix(in srgb,${isRemidiParticipant ? 'var(--warning)' : 'var(--success)'} 13%,transparent);">
+          <div style="font-weight:800;font-size:13px;color:${isRemidiParticipant ? 'var(--warning)' : 'var(--success)'};">
+            ${isRemidiParticipant ? '⚠️ Peserta Remidi Ujian Utama' : '✅ Tuntas Ujian Utama'}
+          </div>
+          <div style="font-size:12px;color:var(--muted);">
+            ${
+              isRemidiParticipant
+                ? `Wajib remidi: ${esc(remidiReasons.join(' & '))}`
+                : 'Muhafadzoh Utama & Taftisy Utama sudah memenuhi syarat lulus.'
+            }
+          </div>
+        </div>
+
+        ${renderPhaseAchievementBlock({
+          phaseTitle: 'FASE PRA (Pra Muhafadzoh & Pra Taftisy)',
+          accentVar: 'var(--primary)',
+          scoreObj: praScore,
+          checksObj: praChecks,
+          curriculum,
+          treatEmptyAsGhoib: false,
+        })}
+
+        ${renderPhaseAchievementBlock({
+          phaseTitle: 'FASE UTAMA (Muhafadzoh & Taftisy Utama)',
+          accentVar: 'var(--accent)',
+          scoreObj: utamaScore,
+          checksObj: utamaChecks,
+          curriculum,
+          treatEmptyAsGhoib: true,
+        })}
+
+        ${
+          isRemidiParticipant || hasRemidiData
+            ? renderPhaseAchievementBlock({
+                phaseTitle: 'HASIL REMIDI (Perbaikan Ujian Utama)',
+                accentVar: 'var(--warning)',
+                scoreObj: remidiScore,
+                checksObj: Object.keys(remidiChecks).length ? mergedRemidiChecks : {},
+                curriculum,
+                treatEmptyAsGhoib: false,
+                emptySubtitle: 'Belum ada catatan nilai remidi',
+              })
+            : ''
+        }
+
+        <div class="col no-print" style="gap:8px;margin-top:4px;">
+          <div class="row">
+            <button type="button" class="btn btn-primary" id="ach-detail-download-pdf" style="flex:1.4;">📄 Unduh PDF Perolehan</button>
+            <button type="button" class="btn btn-success" id="ach-detail-share-qr" style="flex:1;">📤 Bagikan QR</button>
+          </div>
+          <div class="row">
+            <button type="button" class="btn" id="ach-detail-close" style="flex:1;">Tutup</button>
+            <button type="button" class="btn" id="ach-detail-scan-another" style="flex:1.4;">📷 Scan QR Lain</button>
+          </div>
+        </div>
+      </div>`,
+      { wide: true }
+    );
+
+    modal.querySelector('#ach-detail-download-pdf').onclick = () => {
+      openStudentAchievementPdfReport(student);
+    };
+    modal.querySelector('#ach-detail-share-qr').onclick = async () => {
+      await shareStudentQrCard(student);
+    };
+    modal.querySelector('#ach-detail-close').onclick = closeModal;
+    modal.querySelector('#ach-detail-scan-another').onclick = () => {
+      closeModal();
+      launchAchievementScanner();
+    };
+  }
+
+  async function shareStudentQrCard(student) {
+    if (!student) return;
+    try {
+      showToast('Menyiapkan Kartu QR Santri...');
+      const res = await Api.shareOrDownloadQrCard({
+        title: 'KARTU QR & BARCODE SANTRI',
+        subtitle: `PUMPAKTAB • KELAS ${String(student.classId || '').toUpperCase()} (${String(student.gender || '').toUpperCase()})`,
+        payload: Api.buildStudentQrPayload(student),
+        codeLabel: `SNT-${student.id}`,
+        name: student.name,
+        meta: `Kelas ${student.classId} • ${student.gender} • ID ${student.id}`,
+        footer: 'Scan QR untuk Absensi Cepat & Deteksi Perolehan Santri',
+        accentColor: Api.distinctColorForKey(student.id || student.name),
+        filenameBase: `QR_Santri_${student.name}_${student.id}`,
+        shareText: `Kartu QR Santri PUMPAKTAB: ${student.name} (Kelas ${student.classId})`,
+      });
+      if (res.method === 'download') showToast(`Kartu QR diunduh (${res.fileName}) — siap dibagikan!`);
+      else if (res.method === 'share') showToast(`Kartu QR ${student.name} dibagikan!`);
+    } catch (err) {
+      showToast(`Gagal membagikan QR: ${err.message || err}`);
+    }
+  }
+
+  async function shareOfficerQrCard(officer) {
+    if (!officer) return;
+    try {
+      showToast('Menyiapkan Kartu QR Petugas...');
+      const res = await Api.shareOrDownloadQrCard({
+        title: 'KARTU QR ABSENSI PETUGAS',
+        subtitle: `PUMPAKTAB • ${String(officer.dutyRole || 'PETUGAS').toUpperCase()} (${String(officer.phase || '').toUpperCase()})`,
+        payload: Api.buildOfficerQrPayload(officer),
+        name: officer.officerName,
+        meta: `${officer.classOrRegu || '-'} • ${officer.examType || ''}`,
+        footer: 'Scan QR di menu Absensi untuk otomatis tercatat HADIR',
+        accentColor: '#0f172a',
+        filenameBase: `QR_Petugas_${officer.officerName}_${officer.id}`,
+        shareText: `Kartu QR Petugas PUMPAKTAB: ${officer.officerName} (${officer.dutyRole})`,
+      });
+      if (res.method === 'download') showToast(`Kartu QR petugas diunduh (${res.fileName})`);
+      else if (res.method === 'share') showToast(`Kartu QR ${officer.officerName} dibagikan!`);
+    } catch (err) {
+      showToast(`Gagal membagikan QR: ${err.message || err}`);
+    }
+  }
+
+  function openStudentAchievementPdfReport(student) {
+    if (!student) return;
+    const typeKey = Api.getStudentTypeKey(student, state.taftisyCurriculum);
+    const curriculum = state.taftisyCurriculum[typeKey] || [];
+    const exam = state.db.examData || {};
+    const praScore = exam?.pra?.scores?.[student.id] || null;
+    const praChecks = exam?.pra?.checks?.[student.id] || {};
+    const utamaScore = exam?.utama?.scores?.[student.id] || null;
+    const utamaChecks = exam?.utama?.checks?.[student.id] || {};
+    const remidiScore = exam?.remidi?.scores?.[student.id] || null;
+    const remidiChecks = exam?.remidi?.checks?.[student.id] || {};
+
+    const needRemidiMuh = Api.isMuhafadzohRemidiParticipant(utamaScore?.bayan);
+    const needRemidiTaf = Api.isTaftisyRemidiParticipant(student, utamaChecks, state.taftisyCurriculum);
+    const isRemidiParticipant = needRemidiMuh || needRemidiTaf;
+    const remidiReasons = [];
+    if (needRemidiMuh) {
+      const b = String(utamaScore?.bayan || '').trim().toUpperCase();
+      remidiReasons.push(`Muhafadzoh Utama (${b === 'R' ? "Rodi'" : 'Ghoib'})`);
+    }
+    if (needRemidiTaf) {
+      remidiReasons.push(`Taftisy Utama (${!Object.keys(utamaChecks).length ? 'Ghoib' : 'Naqish'})`);
+    }
+    const mergedRemidiChecks = { ...utamaChecks };
+    Object.keys(remidiChecks).forEach((k) => { if (remidiChecks[k]) mergedRemidiChecks[k] = true; });
+
+    const logo = state.visuals?.blangkoLogo || state.visuals?.appLogo || './icon.svg';
+    const printedAt = `${Api.formatDateIso()} ${Api.formatTimeHms()}`;
+
+    const renderPdfPhase = (headerTitle, headerBg, scoreObj, checksObj, treatEmptyAsGhoib, emptySubtitle = 'Belum dinilai') => {
+      const b = String(scoreObj?.bayan || '').trim().toUpperCase();
+      const sc = String(scoreObj?.score || '').trim();
+      const bayanLbl =
+        b === 'J' ? 'Jayyid (J)' : b === 'M' ? 'Mutawasit (M)' : b === 'R' ? "Rodi' (R)" : b === 'G' ? 'Ghoib (G)' : treatEmptyAsGhoib ? 'Ghoib (Belum Ujian)' : emptySubtitle;
+      const hafalan = b === 'G' || !sc ? '-' : sc;
+      const checks = checksObj || {};
+      const hasChecks = Object.keys(checks).length > 0;
+      const cnt = curriculum.filter((k) => checks[k] === true).length;
+      const missing = curriculum.filter((k) => checks[k] !== true);
+      const tafStatus = !hasChecks
+        ? treatEmptyAsGhoib ? 'Ghoib' : emptySubtitle
+        : curriculum.length && cnt === curriculum.length ? 'Tam' : `Naqish (${cnt}/${curriculum.length})`;
+
+      return `
+        <div style="border:1px solid #cbd5e1;border-radius:10px;overflow:hidden;margin-bottom:12px;page-break-inside:avoid;">
+          <div style="background:${headerBg};color:#fff;padding:7px 12px;font-weight:800;font-size:12px;">${esc(headerTitle)}</div>
+          <div style="padding:10px 12px;background:#fff;color:#0f172a;font-size:12px;">
+            <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #e2e8f0;">
+              <span><strong>Muhafadzoh:</strong> Hafalan ${esc(hafalan)}</span>
+              <span><strong>Al-Bayan:</strong> ${esc(bayanLbl)}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;padding:6px 0 4px;">
+              <span><strong>Taftisy Kitab:</strong> Tuntas ${hasChecks ? cnt : 0}/${curriculum.length} kitab</span>
+              <span><strong>Status:</strong> ${esc(tafStatus)}</span>
+            </div>
+            ${
+              curriculum.length
+                ? `<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;">
+                    ${curriculum
+                      .map((bk) => {
+                        const ok = checks[bk] === true;
+                        return `<span style="padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:700;border:1px solid ${ok ? '#16a34a' : '#dc2626'};background:${ok ? '#f0fdf4' : '#fef2f2'};color:${ok ? '#15803d' : '#b91c1c'};">${ok ? '✓' : '✕'} ${esc(bk)}</span>`;
+                      })
+                      .join('')}
+                  </div>`
+                : ''
+            }
+            ${
+              hasChecks && missing.length
+                ? `<div style="margin-top:6px;font-size:11px;color:#b91c1c;font-weight:700;">Kitab kurang: ${esc(missing.join(', '))}</div>`
+                : ''
+            }
+          </div>
+        </div>`;
+    };
+
+    const modal = openModal(
+      `PDF Perolehan — ${student.name}`,
+      `
+      <style>@media print { @page { size: A4 portrait; margin: 12mm; } }</style>
+      <div class="row-between no-print" style="margin-bottom:10px;">
+        <span style="font-size:12px;color:var(--muted);">Pilih <strong>Simpan sebagai PDF</strong> pada dialog cetak untuk mengunduh berkas PDF.</span>
+        <div class="row">
+          <button type="button" class="btn btn-sm" id="pdf-back-detail">← Kembali</button>
+          <button type="button" class="btn btn-primary" id="pdf-trigger-print">📄 Unduh / Simpan PDF</button>
+        </div>
+      </div>
+      <div style="background:#fff;color:#0f172a;padding:18px;border-radius:12px;border:1px solid #cbd5e1;">
+        <div style="display:flex;align-items:center;gap:12px;border-bottom:2px solid #0b4f3a;padding-bottom:10px;margin-bottom:12px;">
+          <img src="${esc(logo)}" alt="Logo" width="44" height="44" style="object-fit:contain;" />
+          <div style="flex:1;text-align:center;">
+            <div style="font-weight:900;font-size:15px;color:#0b4f3a;">LAPORAN DETAIL PEROLEHAN SANTRI PUMPAKTAB</div>
+            <div style="font-size:11px;color:#475569;">Rincian Lengkap Fase Pra, Fase Utama, dan Hasil Remidi</div>
+            <div style="font-size:10px;color:#64748b;">Dicetak: ${esc(printedAt)}</div>
+          </div>
+        </div>
+
+        <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;margin-bottom:12px;">
+          <div style="font-weight:900;font-size:15px;">${esc(student.name)}</div>
+          <div style="font-size:11.5px;color:#334155;margin-top:2px;">ID Santri: ${esc(student.id)} • Kelas ${esc(student.classId)} • ${esc(student.gender)} • Tipe Kurikulum ${esc(typeKey)}</div>
+          <div style="margin-top:5px;font-size:11.5px;font-weight:800;color:${isRemidiParticipant ? '#b45309' : '#047857'};">
+            ${isRemidiParticipant ? `STATUS: PESERTA REMIDI — Wajib: ${esc(remidiReasons.join(' & '))}` : 'STATUS: TUNTAS UJIAN UTAMA (Muhafadzoh & Taftisy Utama lulus)'}
+          </div>
+        </div>
+
+        ${renderPdfPhase('FASE PRA (Pra Muhafadzoh & Pra Taftisy)', '#0369a1', praScore, praChecks, false)}
+        ${renderPdfPhase('FASE UTAMA (Muhafadzoh & Taftisy Utama)', '#0b4f3a', utamaScore, utamaChecks, true)}
+        ${renderPdfPhase(
+          'HASIL REMIDI (Perbaikan Ujian Utama)',
+          '#b45309',
+          remidiScore,
+          Object.keys(remidiChecks).length ? mergedRemidiChecks : {},
+          false,
+          isRemidiParticipant ? 'Belum ada catatan nilai remidi' : 'Tidak perlu remidi'
+        )}
+
+        <div style="font-size:10px;color:#64748b;margin-top:8px;">
+          Dokumen resmi hasil deteksi QR PUMPAKTAB • Peserta remidi mencakup santri Rodi' (R), Naqish, dan Ghoib pada Ujian Utama.
+        </div>
+      </div>`,
+      { wide: true }
+    );
+
+    modal.querySelector('#pdf-back-detail').onclick = () => openStudentAchievementDetail(student);
+    modal.querySelector('#pdf-trigger-print').onclick = () => window.print();
+    setTimeout(() => {
+      try { window.print(); } catch (_) {}
+    }, 250);
+  }
+
+  function launchAchievementScanner() {
+    Scanner.openAchievementScanner({
+      students: state.db.students || [],
+      onStudentSelected: (student) => {
+        openStudentAchievementDetail(student);
+      },
+      onClose: () => {},
+    });
   }
 
   // -----------------------------------------------------------------------
@@ -516,6 +936,23 @@
     if (!state.db.examData) state.db.examData = {};
     if (!state.db.examData[phase]) state.db.examData[phase] = { scores: {}, checks: {} };
 
+    let utamaRefText = '';
+    if (scope.isRemidi) {
+      if (scope.isTaftisy) {
+        const curr = state.taftisyCurriculum[typeKey] || [];
+        const uChecks = state.db.examData?.utama?.checks?.[student.id] || {};
+        const missing = curr.filter((k) => uChecks[k] !== true);
+        utamaRefText = !Object.keys(uChecks).length
+          ? 'Nilai Utama: Ghoib'
+          : !missing.length
+          ? 'Nilai Utama: Tam'
+          : `Utama Kurang: ${missing.join(', ')}`;
+      } else {
+        const uSc = state.db.examData?.utama?.scores?.[student.id];
+        utamaRefText = `Nilai Utama: ${uSc?.score || '-'} (${uSc?.bayan || 'G'})`;
+      }
+    }
+
     if (!scope.isTaftisy) {
       const lim = state.muhafadzohLimits[typeKey]?.[scope.semester] || null;
       const arab = Api.isArabicLimit(lim);
@@ -530,6 +967,7 @@
           <div class="stat-tile col" style="gap:3px;">
             <strong style="font-size:16px;">${esc(student.name)}</strong>
             <div style="font-size:12px;color:var(--muted);">Kelas ${esc(student.classId)} • Tipe ${esc(typeKey)} • ${esc(scope.examKind.label)}</div>
+            ${utamaRefText ? `<div><span class="badge badge-warning" style="margin-top:4px;">${esc(utamaRefText)}</span></div>` : ''}
             ${
               lim
                 ? `<div class="${arab ? 'rtl-arabic' : ''}" style="font-size:12px;color:var(--primary);margin-top:4px;">
@@ -540,8 +978,8 @@
           </div>
 
           <div>
-            <label class="label">${arab ? 'Lafadz / Batas Hafalan' : 'Jumlah Bait / Skor Hafalan (Auto-Bayan)'}</label>
-            <input id="popup-muh-score" class="input ${arab ? 'rtl-arabic' : ''}" value="${esc(currentScore)}" placeholder="${arab ? 'Ketik lafadz...' : 'Contoh: 92'}" />
+            <label class="label">${arab ? "Maqro' / Lafadz Tasrif" : 'Jumlah Bait / Angka Hafalan (Auto-Bayan)'}</label>
+            <input id="popup-muh-score" class="input ${arab ? 'rtl-arabic' : ''}" value="${esc(currentScore)}" ${currentBayan === 'G' ? 'disabled' : ''} placeholder="${arab ? 'Ketik lafadz...' : 'Contoh: 92'}" />
           </div>
 
           <div>
@@ -565,7 +1003,7 @@
           </div>
 
           <div class="row" style="justify-content:flex-end;">
-            <button type="button" class="btn" id="popup-save-close">Simpan</button>
+            <button type="button" class="btn" id="popup-save-close">Tutup</button>
             ${
               index + 1 < list.length
                 ? `<button type="button" class="btn btn-primary" id="popup-save-next">Simpan & Lanjut →</button>`
@@ -583,11 +1021,14 @@
           b.style.borderColor = currentBayan === code ? clr : 'var(--border)';
           b.style.background = currentBayan === code ? `color-mix(in srgb,${clr} 22%,transparent)` : 'var(--surface-2)';
         });
+        scoreInp.disabled = currentBayan === 'G';
       };
 
       const scoreInp = modal.querySelector('#popup-muh-score');
-      scoreInp.focus();
-      scoreInp.select();
+      if (currentBayan !== 'G') {
+        scoreInp.focus();
+        scoreInp.select();
+      }
       scoreInp.oninput = () => {
         currentScore = scoreInp.value;
         const auto = Api.calculateAlBayan(currentScore, lim);
@@ -599,7 +1040,8 @@
 
       modal.querySelectorAll('[data-pick-bayan]').forEach((b) => {
         b.onclick = () => {
-          currentBayan = b.getAttribute('data-pick-bayan');
+          const picked = b.getAttribute('data-pick-bayan');
+          currentBayan = currentBayan === picked ? '' : picked;
           if (currentBayan === 'G') {
             currentScore = '';
             scoreInp.value = '';
@@ -637,6 +1079,7 @@
           <div class="stat-tile col" style="gap:3px;">
             <strong style="font-size:16px;">${esc(student.name)}</strong>
             <div style="font-size:12px;color:var(--muted);">Kelas ${esc(student.classId)} • Tipe ${esc(typeKey)} • ${curr.length} Kitab</div>
+            ${utamaRefText ? `<div><span class="badge badge-warning" style="margin-top:4px;">${esc(utamaRefText)}</span></div>` : ''}
           </div>
 
           <div class="row">
@@ -810,8 +1253,18 @@
         if (!ok) return showToast('Kata sandi salah!');
         const prof = (state.db.userProfiles || []).find((p) => p.accountKey === key);
         const role = prof?.role || (Api.ROLES.includes(key) ? key : 'Panitia');
-        saveSession({ accountKey: key, displayName: prof?.displayName || key, role, photoUrl: prof?.photoUrl || '' });
-        showToast(`Selamat datang, ${prof?.displayName || key}`);
+        const newSession = { accountKey: key, displayName: prof?.displayName || key, role, photoUrl: prof?.photoUrl || '' };
+        saveSession(newSession);
+        if (fd.get('enableBiometric') === 'on' && state.biometricSupported) {
+          try {
+            await Api.enrollBiometric(newSession);
+            showToast(`Selamat datang, ${newSession.displayName} (Biometrik aktif)`);
+          } catch (_) {
+            showToast(`Selamat datang, ${newSession.displayName}`);
+          }
+        } else {
+          showToast(`Selamat datang, ${newSession.displayName}`);
+        }
         render();
         syncDatabase(true);
       };
@@ -831,19 +1284,20 @@
         await Api.postAction('registerUser', { accountKey, displayName, role, passwordHash, photoUrl: '' });
         if (!state.db.users) state.db.users = {};
         state.db.users[accountKey] = passwordHash;
-        saveSession({ accountKey, displayName, role, photoUrl: '' });
-        showToast('Akun terdaftar & tersinkron ke database!');
+        const newSession = { accountKey, displayName, role, photoUrl: '' };
+        saveSession(newSession);
+        if (fd.get('enableBiometric') === 'on' && state.biometricSupported) {
+          try {
+            await Api.enrollBiometric(newSession);
+            showToast('Akun terdaftar & Biometrik aktif!');
+          } catch (_) {
+            showToast('Akun terdaftar & tersinkron ke database!');
+          }
+        } else {
+          showToast('Akun terdaftar & tersinkron ke database!');
+        }
         render();
         syncDatabase(true);
-      };
-    }
-
-    const loginApiForm = document.getElementById('login-api-form');
-    if (loginApiForm) {
-      loginApiForm.onsubmit = (e) => {
-        e.preventDefault();
-        Api.setApiUrl(new FormData(loginApiForm).get('apiUrl'));
-        syncDatabase(false);
       };
     }
 
@@ -1109,9 +1563,12 @@
       };
     });
 
-    // Click actions
+    // Click actions (stopPropagation so nested button inside clickable card doesn't double-fire)
     document.querySelectorAll('[data-action]').forEach((btn) => {
-      btn.onclick = () => handleAction(btn.getAttribute('data-action'), btn);
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        handleAction(btn.getAttribute('data-action'), btn);
+      };
     });
   }
 
@@ -1259,11 +1716,16 @@
         showToast(res.queued ? `${payload.length} nilai masuk antrean offline` : `${payload.length} nilai Muhafadzoh tersimpan ke Sheets!`);
       }
       render();
+    } else if (action === 'open-achievement-qr') {
+      launchAchievementScanner();
+    } else if (action === 'open-student-achievement') {
+      const st = (state.db.students || []).find((s) => String(s.id) === String(id));
+      if (st) openStudentAchievementDetail(st);
     } else if (action === 'export-blangko-pdf') {
       const scope = state._penilaianScope || Core.computePenilaianScope(state);
       const examPhase = state.db.examData?.[scope.phase] || { scores: {}, checks: {} };
       const logo = state.visuals?.blangkoLogo || state.visuals?.appLogo || './icon.svg';
-      const groupTitle = scope.isUtamaGroup ? `${scope.selectedRegu} (${scope.gender})` : `${scope.selectedClass} (${scope.gender})`;
+      const groupTitle = scope.useReguFilter ? `${scope.selectedRegu} (${scope.gender})` : `${scope.selectedClass} (${scope.gender})`;
       openModal(
         `Blangko Penilaian F4 — ${scope.examKind.label}`,
         `
@@ -1332,47 +1794,141 @@
     } else if (action === 'export-data-pdf') {
       const ds = state._dataSantriScope || Core.computeDataSantriDisplay(state);
       const logo = state.visuals?.blangkoLogo || state.visuals?.appLogo || './icon.svg';
+      const exam = state.db.examData || {};
+
+      const formatMuhPdf = (sc, fallbackGhoib = false) => {
+        const b = String(sc?.bayan || '').trim().toUpperCase();
+        const sVal = String(sc?.score || '').trim();
+        if (b === 'G') return 'Ghoib';
+        if (sVal || b) return `${sVal || '-'} (${b || '-'})`;
+        return fallbackGhoib ? 'Ghoib' : '-';
+      };
+
+      const formatTafPdf = (student, checks, fallbackGhoib = false) => {
+        const curr = state.taftisyCurriculum[Api.getStudentTypeKey(student, state.taftisyCurriculum)] || [];
+        if (!checks || !Object.keys(checks).length) return fallbackGhoib ? 'Ghoib' : '-';
+        const cnt = curr.filter((k) => checks[k] === true).length;
+        return curr.length && cnt === curr.length ? 'Tam' : `Naqish (${cnt}/${curr.length})`;
+      };
+
+      const pdfRows = ds.list.map((row) => {
+        const st = row.student;
+        const curr = state.taftisyCurriculum[Api.getStudentTypeKey(st, state.taftisyCurriculum)] || [];
+        const praSc = exam?.pra?.scores?.[st.id];
+        const praChk = exam?.pra?.checks?.[st.id] || {};
+        const utamaSc = exam?.utama?.scores?.[st.id];
+        const utamaChk = exam?.utama?.checks?.[st.id] || {};
+        const remidiSc = exam?.remidi?.scores?.[st.id];
+        const remidiChk = exam?.remidi?.checks?.[st.id] || {};
+
+        const needRemMuh = Api.isMuhafadzohRemidiParticipant(utamaSc?.bayan);
+        const needRemTaf = Api.isTaftisyRemidiParticipant(st, utamaChk, state.taftisyCurriculum);
+
+        const hasRemMuh = Boolean(remidiSc && (String(remidiSc.score || '').trim() || String(remidiSc.bayan || '').trim()));
+        const remMuhLabel = hasRemMuh ? formatMuhPdf(remidiSc) : needRemMuh ? 'Wajib' : '-';
+
+        const mergedRemidiChecks = { ...utamaChk };
+        Object.keys(remidiChk).forEach((k) => {
+          if (remidiChk[k]) mergedRemidiChecks[k] = true;
+        });
+        const remTafLabel = Object.keys(remidiChk).length
+          ? formatTafPdf(st, mergedRemidiChecks)
+          : needRemTaf
+          ? 'Wajib'
+          : '-';
+
+        const remainingMissing = curr.filter((k) => mergedRemidiChecks[k] !== true);
+        let ketLabel = 'Tuntas';
+        if (row.predikat === 'Naqish' && row.missing !== '-') {
+          ketLabel = row.missing;
+        } else if (needRemTaf && remainingMissing.length && Object.keys(mergedRemidiChecks).length) {
+          ketLabel = `Kurang: ${remainingMissing.join(', ')}`;
+        } else if (needRemMuh || needRemTaf) {
+          const tags = [];
+          if (needRemMuh) tags.push('Muh');
+          if (needRemTaf) tags.push('Taf');
+          ketLabel = `Remidi: ${tags.join('/')}`;
+        }
+
+        return {
+          name: st.name,
+          classId: st.classId,
+          praMuh: formatMuhPdf(praSc, false),
+          praTaf: formatTafPdf(st, praChk, false),
+          utamaMuh: formatMuhPdf(utamaSc, true),
+          utamaTaf: formatTafPdf(st, utamaChk, true),
+          remidiMuh: remMuhLabel,
+          remidiTaf: remTafLabel,
+          ket: ketLabel,
+        };
+      });
+
       openModal(
-        `Data Perolehan Santri (${ds.list.length})`,
+        `Data Perolehan Santri (${pdfRows.length}) — PRA, UTAMA & REMIDI`,
         `
+        <style media="print">@page { size: A4 landscape; margin: 10mm; }</style>
         <div class="row-between no-print" style="margin-bottom:10px;">
-          <span style="font-size:12px;color:var(--muted);">Cetak atau Simpan sebagai PDF.</span>
-          <button class="btn btn-primary" onclick="window.print()">🖨️ Cetak / PDF</button>
+          <span style="font-size:12px;color:var(--muted);">Format A4 Landscape mencakup Fase Pra, Fase Utama, Remidi & Keterangan.</span>
+          <button class="btn btn-primary" onclick="window.print()">🖨️ Cetak / Simpan PDF</button>
         </div>
-        <div style="background:#fff;color:#000;padding:16px;border-radius:10px;">
+        <div style="background:#fff;color:#000;padding:16px;border-radius:10px;overflow-x:auto;">
           <div style="display:flex;align-items:center;gap:12px;border-bottom:2px solid #000;padding-bottom:8px;margin-bottom:10px;">
             <img src="${esc(logo)}" alt="Logo" style="width:42px;height:42px;object-fit:contain;" />
             <div style="flex:1;text-align:center;">
               <div style="font-weight:900;font-size:15px;">DATA PEROLEHAN SANTRI PUMPAKTAB</div>
-              <div style="font-size:11px;">Fase ${esc(ds.phase.toUpperCase())} • ${esc(ds.gender)} • ${esc(ds.selectedClass)}</div>
+              <div style="font-size:11px;">Fase PRA, UTAMA &amp; REMIDI • ${esc(ds.gender)} • ${esc(ds.selectedClass)}</div>
             </div>
           </div>
-          <table style="width:100%;border-collapse:collapse;font-size:11px;color:#000;">
+          <table style="width:100%;border-collapse:collapse;font-size:10.5px;color:#000;">
             <thead>
               <tr>
-                <th style="border:1px solid #000;padding:5px;color:#000;">No</th>
-                <th style="border:1px solid #000;padding:5px;color:#000;">Nama</th>
-                <th style="border:1px solid #000;padding:5px;color:#000;">Kls</th>
-                <th style="border:1px solid #000;padding:5px;color:#000;">Muhafadzoh</th>
-                <th style="border:1px solid #000;padding:5px;color:#000;">Taftisy</th>
-                <th style="border:1px solid #000;padding:5px;color:#000;">Kurang Kitab</th>
+                <th colspan="3" style="border:1px solid #000;padding:4px;text-align:center;background:#0f172a;color:#fff;">IDENTITAS SANTRI</th>
+                <th colspan="2" style="border:1px solid #000;padding:4px;text-align:center;background:#0369a1;color:#fff;">FASE PRA</th>
+                <th colspan="2" style="border:1px solid #000;padding:4px;text-align:center;background:#047857;color:#fff;">FASE UTAMA</th>
+                <th colspan="2" style="border:1px solid #000;padding:4px;text-align:center;background:#b45309;color:#fff;">REMIDI</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#334155;color:#fff;">KETERANGAN</th>
+              </tr>
+              <tr>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">NO</th>
+                <th style="border:1px solid #000;padding:4px;text-align:left;background:#e2e8f0;color:#000;">NAMA SANTRI</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">KLS</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">MUHAFADZOH</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">TAFTISY</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">MUHAFADZOH</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">TAFTISY</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">MUHAFADZOH</th>
+                <th style="border:1px solid #000;padding:4px;text-align:center;background:#e2e8f0;color:#000;">TAFTISY</th>
+                <th style="border:1px solid #000;padding:4px;text-align:left;background:#e2e8f0;color:#000;">KURANG KITAB / STATUS</th>
               </tr>
             </thead>
             <tbody>
-              ${ds.list
+              ${pdfRows
                 .map(
-                  (r, i) => `<tr><td style="border:1px solid #000;padding:4px;text-align:center;">${i + 1}</td><td style="border:1px solid #000;padding:4px;">${esc(r.student.name)}</td><td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.student.classId)}</td><td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.hafalan)} (${esc(r.bayan)})</td><td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.predikat)}</td><td style="border:1px solid #000;padding:4px;">${esc(r.missing)}</td></tr>`
+                  (r, i) => `
+                  <tr style="background:${i % 2 === 1 ? '#f8fafc' : '#fff'};">
+                    <td style="border:1px solid #000;padding:4px;text-align:center;">${i + 1}</td>
+                    <td style="border:1px solid #000;padding:4px;font-weight:700;">${esc(r.name)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.classId)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.praMuh)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.praTaf)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.utamaMuh)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;">${esc(r.utamaTaf)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;${r.remidiMuh === 'Wajib' ? 'color:#b45309;font-weight:700;' : ''}">${esc(r.remidiMuh)}</td>
+                    <td style="border:1px solid #000;padding:4px;text-align:center;${r.remidiTaf === 'Wajib' ? 'color:#b45309;font-weight:700;' : ''}">${esc(r.remidiTaf)}</td>
+                    <td style="border:1px solid #000;padding:4px;">${esc(r.ket)}</td>
+                  </tr>`
                 )
                 .join('')}
             </tbody>
           </table>
-        </div>`
+        </div>`,
+        { wide: true }
       );
     } else if (action === 'show-student-qr') {
       const st = (state.db.students || []).find((s) => s.id === id);
       if (!st) return;
       const logo = state.visuals?.blangkoLogo || state.visuals?.appLogo || './icon.svg';
-      openModal(
+      const qrModal = openModal(
         `Kartu QR Santri — ${st.name}`,
         `
         <div class="qr-card-box">
@@ -1384,9 +1940,11 @@
           <div style="font-size:12px;">Kelas ${esc(st.classId)} • ${esc(st.gender)} • ID: ${esc(st.id)}</div>
         </div>
         <div class="row no-print" style="margin-top:12px;justify-content:flex-end;">
-          <button class="btn btn-primary" onclick="window.print()">🖨️ Cetak Kartu</button>
+          <button type="button" class="btn btn-success" id="btn-share-student-qr" style="flex:1;">📤 Bagikan QR</button>
+          <button type="button" class="btn btn-primary" onclick="window.print()" style="flex:1;">🖨️ Cetak Kartu</button>
         </div>`
       );
+      qrModal.querySelector('#btn-share-student-qr').onclick = () => shareStudentQrCard(st);
     } else if (action === 'open-student-qr-sheet') {
       const ds = state._dataSantriScope || Core.computeDataSantriDisplay(state);
       const list = ds.list.map((x) => x.student).slice(0, 60);
@@ -1667,7 +2225,7 @@
     } else if (action === 'show-officer-qr') {
       const o = (state.db.petugasUjianData || []).find((x) => x.id === id);
       if (!o) return;
-      openModal(
+      const oModal = openModal(
         `Kartu QR Petugas — ${o.officerName}`,
         `
         <div class="qr-card-box">
@@ -1677,9 +2235,11 @@
           <div style="font-size:12px;">${esc(o.classOrRegu)} • Fase ${esc(o.phase)}</div>
         </div>
         <div class="row no-print" style="margin-top:12px;justify-content:flex-end;">
-          <button class="btn btn-primary" onclick="window.print()">🖨️ Cetak</button>
+          <button type="button" class="btn btn-success" id="btn-share-officer-qr" style="flex:1;">📤 Bagikan QR</button>
+          <button type="button" class="btn btn-primary" onclick="window.print()" style="flex:1;">🖨️ Cetak</button>
         </div>`
       );
+      oModal.querySelector('#btn-share-officer-qr').onclick = () => shareOfficerQrCard(o);
     } else if (action === 'open-officer-qr-sheet') {
       const list = state.db.petugasUjianData || [];
       openModal(
@@ -1998,6 +2558,36 @@
       const text = `*INFO PUMPAKTAB*\nDari: ${p.authorName} (${p.authorRole})\nWaktu: ${p.time}\n\n${p.text}${p.imageUrl ? '\n\nLampiran: ' + p.imageUrl : ''}`;
       await copyToClipboard(text, 'Pengumuman disalin untuk WhatsApp!');
 
+      // ---------------- BIOMETRIK (WebAuthn — Parity APK) ----------------
+    } else if (action === 'biometric-login') {
+      try {
+        const unlocked = await Api.authenticateBiometric();
+        const prof = (state.db.userProfiles || []).find((p) => p.accountKey === unlocked.accountKey);
+        saveSession({
+          accountKey: unlocked.accountKey,
+          displayName: prof?.displayName || unlocked.displayName || unlocked.accountKey,
+          role: prof?.role || unlocked.role || 'Panitia',
+          photoUrl: prof?.photoUrl || unlocked.photoUrl || '',
+        });
+        showToast(`Login biometrik berhasil: ${state.session.displayName}`);
+        render();
+        syncDatabase(true);
+      } catch (err) {
+        showToast(err?.message || 'Verifikasi biometrik dibatalkan atau gagal.');
+      }
+    } else if (action === 'enable-biometric') {
+      try {
+        await Api.enrollBiometric(state.session);
+        showToast('Autentikasi Biometrik berhasil diaktifkan di perangkat ini!');
+        render();
+      } catch (err) {
+        showToast(err?.message || 'Gagal mengaktifkan biometrik.');
+      }
+    } else if (action === 'disable-biometric') {
+      Api.disableBiometric();
+      showToast('Autentikasi Biometrik dinonaktifkan.');
+      render();
+
       // ---------------- PENGATURAN AKSES MENU ROLE ----------------
     } else if (action === 'toggle-menu-access') {
       const role = btn.getAttribute('data-role');
@@ -2024,10 +2614,21 @@
   window.addEventListener('online', () => {
     Api.flushOfflineQueue().then((r) => {
       if (r.sent > 0) showToast(`Online kembali: ${r.sent} antrean terkirim!`);
+      syncDatabase(true);
     });
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.onLine && Date.now() - lastAutoSyncAt > 20000) {
+      syncDatabase(true);
+    }
+  });
+
   // Boot
+  Api.isBiometricSupported().then((ok) => {
+    state.biometricSupported = ok;
+    render();
+  });
   render();
   syncDatabase(true);
 })();

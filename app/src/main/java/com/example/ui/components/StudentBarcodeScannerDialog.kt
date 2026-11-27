@@ -60,8 +60,10 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import android.widget.Toast
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -1398,6 +1400,7 @@ fun StudentBarcodeCardDialog(
     student: StudentItem,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val accentColor = remember(student.id) { Color(QrAttendanceManager.distinctAccentColorInt(student.id)) }
     val qrBitmap = remember(student.id, student.name, student.classId) {
         QrAttendanceManager.generateQrBitmap(QrAttendanceManager.encodeStudentQr(student), 440)
@@ -1476,8 +1479,37 @@ fun StudentBarcodeCardDialog(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                    Text("Tutup")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Text("Tutup")
+                    }
+                    Button(
+                        onClick = {
+                            runCatching {
+                                val file = QrAttendanceManager.createShareableStudentQrCardPng(context, student)
+                                QrAttendanceManager.shareStudentQrCardPng(context, file, student)
+                            }.onFailure {
+                                Toast.makeText(context, "Gagal membagikan QR santri.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .height(48.dp)
+                            .testTag("student_qr_share_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Bagikan QR")
+                    }
                 }
             }
         }

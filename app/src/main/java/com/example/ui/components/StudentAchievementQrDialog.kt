@@ -45,9 +45,12 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Keyboard
+import android.widget.Toast
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -89,6 +92,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.core.AttendanceFeedbackEngine
+import com.example.core.PdfService
 import com.example.core.QrAttendanceManager
 import com.example.core.ScanFeedbackType
 import com.example.core.StudentBarcodeResolveResult
@@ -581,6 +585,7 @@ private fun StudentAchievementDetailSheet(
     onScanAnother: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val semantic = LocalPumpaktabColors.current
     val curriculum = remember(student.type, taftisyCurriculum) {
         taftisyCurriculum[student.type].orEmpty()
@@ -662,6 +667,21 @@ private fun StudentAchievementDetailSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    IconButton(
+                        onClick = {
+                            runCatching {
+                                val pngFile = QrAttendanceManager.createShareableStudentQrCardPng(context, student)
+                                QrAttendanceManager.shareStudentQrCardPng(context, pngFile, student)
+                            }.onFailure {
+                                Toast.makeText(context, "Gagal membagikan QR santri.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("achievement_qr_share_qr")
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = "Bagikan QR Santri", tint = accentColor)
                     }
                     IconButton(
                         onClick = onDismiss,
@@ -760,32 +780,67 @@ private fun StudentAchievementDetailSheet(
             HorizontalDivider(color = semantic.cardBorder)
 
             // Bottom Action Bar
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text("Tutup")
-                }
                 Button(
-                    onClick = onScanAnother,
+                    onClick = {
+                        runCatching {
+                            val pdfFile = PdfService.generateStudentAchievementDetailPdf(
+                                context = context,
+                                student = student,
+                                scoresMap = scoresMap,
+                                checksMap = checksMap,
+                                taftisyCurriculum = taftisyCurriculum
+                            )
+                            val saved = PdfService.savePdfToDownloads(context, pdfFile, pdfFile.name)
+                            if (saved.isSuccess) {
+                                Toast.makeText(context, saved.getOrNull() ?: "PDF tersimpan di Downloads/PUMPAKTAB", Toast.LENGTH_LONG).show()
+                            }
+                            PdfService.sharePdfFile(context, pdfFile, "Unduh / Bagikan Rapor ${student.name}")
+                        }.onFailure {
+                            Toast.makeText(context, "Gagal membuat PDF: ${it.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     modifier = Modifier
-                        .weight(1.4f)
+                        .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("achievement_qr_scan_another"),
+                        .testTag("achievement_qr_download_pdf"),
                     shape = RoundedCornerShape(14.dp)
                 ) {
-                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Scan QR Lain")
+                    Text("Unduh PDF Perolehan")
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Tutup")
+                    }
+                    OutlinedButton(
+                        onClick = onScanAnother,
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .height(48.dp)
+                            .testTag("achievement_qr_scan_another"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Scan QR Lain")
+                    }
                 }
             }
         }

@@ -393,4 +393,102 @@ object QrAttendanceManager {
         }
         context.startActivity(Intent.createChooser(intent, "Bagikan Kartu QR $officerName"))
     }
+
+    fun createShareableStudentQrCardPng(context: Context, student: StudentItem): File {
+        val width = 760
+        val height = 1040
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.parseColor("#F8FAFC"))
+
+        val accentInt = distinctAccentColorInt(student.id)
+        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentInt
+            style = Paint.Style.FILL
+        }
+        canvas.drawRoundRect(RectF(28f, 28f, width - 28f, height - 28f), 36f, 36f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+        })
+        canvas.drawRoundRect(RectF(28f, 28f, width - 28f, height - 28f), 36f, 36f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        })
+        canvas.drawRoundRect(RectF(28f, 28f, width - 28f, 168f), 36f, 36f, headerPaint)
+        canvas.drawRect(28f, 128f, width - 28f, 168f, headerPaint)
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 34f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F1F5F9")
+            textSize = 22f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("KARTU QR & BARCODE SANTRI", width / 2f, 88f, titlePaint)
+        canvas.drawText("PUMPAKTAB • KELAS ${student.classId.uppercase()} (${student.gender.uppercase()})", width / 2f, 130f, subTitlePaint)
+
+        val qrBmp = generateQrBitmap(encodeStudentQr(student), 440)
+        val qrLeft = (width - qrBmp.width) / 2f
+        canvas.drawBitmap(qrBmp, qrLeft, 200f, null)
+        qrBmp.recycle()
+
+        val compactCode = encodeStudentCompactCode(student)
+        val barBmp = generateCode128Bitmap(compactCode, 480, 100)
+        val barLeft = (width - barBmp.width) / 2f
+        canvas.drawBitmap(barBmp, barLeft, 666f, null)
+        barBmp.recycle()
+
+        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 22f
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.CENTER
+        }
+        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 36f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val infoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#334155")
+            textSize = 24f
+            textAlign = Paint.Align.CENTER
+        }
+        val mutedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#64748B")
+            textSize = 19f
+            textAlign = Paint.Align.CENTER
+        }
+
+        canvas.drawText(compactCode, width / 2f, 798f, codePaint)
+        canvas.drawText(student.name.take(30), width / 2f, 856f, namePaint)
+        canvas.drawText("Kelas ${student.classId} • ${student.gender} • ID ${student.id}", width / 2f, 902f, infoPaint)
+        canvas.drawText("Scan QR untuk Absensi Cepat & Deteksi Perolehan Santri", width / 2f, 960f, mutedPaint)
+
+        val dir = File(context.cacheDir, "qr_cards").apply { mkdirs() }
+        val safeName = student.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { student.id }
+        val outFile = File(dir, "QR_Santri_${safeName}_${student.id}.png")
+        FileOutputStream(outFile).use { out ->
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        bmp.recycle()
+        return outFile
+    }
+
+    fun shareStudentQrCardPng(context: Context, file: File, student: StudentItem) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TEXT, "Kartu QR & Barcode Santri PUMPAKTAB: ${student.name} (Kelas ${student.classId})")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Bagikan Kartu QR ${student.name}"))
+    }
 }

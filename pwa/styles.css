@@ -469,6 +469,29 @@ tr:last-child td { border-bottom: none; }
   border-radius: 22px;
   padding: 20px;
 }
+.modal-card-wide {
+  max-width: 980px;
+}
+.kitab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+.kitab-chip-ok {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  color: var(--success);
+}
+.kitab-chip-miss {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  color: var(--danger);
+}
 
 .scanner-modal {
   position: fixed;
@@ -558,6 +581,7 @@ tr:last-child td { border-bottom: none; }
 
 @media print {
   .sidebar, .topbar, .bottom-nav, .no-print { display: none !important; }
+  body.printing-modal .app-shell { display: none !important; }
   body { background: #fff !important; color: #000 !important; background-image: none !important; }
   .card { border: 1px solid #ccc; box-shadow: none; break-inside: avoid; background: #fff !important; color: #000 !important; }
   .modal-backdrop { position: static; background: #fff; padding: 0; }

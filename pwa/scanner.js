@@ -556,5 +556,281 @@ window.PumpaktabScanner = (function () {
     startCamera();
   }
 
-  return { open, close };
+  // =========================================================================
+  // STUDENT ACHIEVEMENT QR/BARCODE DETECTOR (PARITY DENGAN StudentAchievementQrDialog.kt)
+  // =========================================================================
+  function openAchievementScanner({ students = [], onStudentSelected, onClose }) {
+    let achActive = true;
+    let achStream = null;
+    let achRafId = null;
+    let achFacing = 'environment';
+    let achTorch = false;
+    let achDetector = null;
+    let achCanvas = null;
+    let achCtx = null;
+    let lastScanAt = 0;
+
+    function stopAchCam() {
+      if (achRafId) {
+        cancelAnimationFrame(achRafId);
+        achRafId = null;
+      }
+      if (achStream) {
+        achStream.getTracks().forEach((t) => t.stop());
+        achStream = null;
+      }
+    }
+
+    function closeAch(invokeCallback = true) {
+      achActive = false;
+      stopAchCam();
+      const el = document.getElementById('achievement-scanner-modal-root');
+      if (el) el.remove();
+      if (invokeCallback && typeof onClose === 'function') onClose();
+    }
+
+    function setError(msg) {
+      const box = document.getElementById('ach-scan-status-box');
+      if (!box) return;
+      if (!msg) {
+        box.style.borderColor = 'rgba(255,255,255,0.16)';
+        box.style.background = 'rgba(9,15,30,0.86)';
+        box.innerHTML = `<div style="font-size:12px;color:#e2e8f0;text-align:center;">Arahkan kamera ke QR Kartu Ujian / Kartu Barcode Santri untuk melihat rincian perolehan Fase Pra, Utama, dan Remidi.</div>`;
+      } else {
+        box.style.borderColor = '#ef4444';
+        box.style.background = 'rgba(127,29,29,0.92)';
+        box.innerHTML = `<div style="font-size:12px;color:#fff;font-weight:700;">⚠️ ${Api.esc(msg)}</div>`;
+      }
+    }
+
+    function showCandidates(studentName, candidates) {
+      const wrap = document.getElementById('ach-ambiguous-wrap');
+      if (!wrap) return;
+      if (!candidates || !candidates.length) {
+        wrap.innerHTML = '';
+        return;
+      }
+      wrap.innerHTML = `
+        <div class="scanner-pill col" style="border-color:#f59e0b;gap:6px;">
+          <div style="font-weight:800;font-size:13px;color:#fbbf24;">Pilih Santri (${Api.esc(studentName)})</div>
+          ${candidates
+            .map(
+              (c) => `
+              <button type="button" class="btn btn-sm" data-pick-ach-student="${Api.esc(c.id)}" style="justify-content:space-between;width:100%;background:rgba(255,255,255,0.08);color:#fff;">
+                <span>${Api.esc(c.name)} (${Api.esc(c.id)})</span>
+                <span style="color:#93c5fd;font-size:11px;">Kelas ${Api.esc(c.classId)} • ${Api.esc(c.gender)}</span>
+              </button>`
+            )
+            .join('')}
+        </div>`;
+      wrap.querySelectorAll('[data-pick-ach-student]').forEach((btn) => {
+        btn.onclick = () => {
+          const pickedId = btn.getAttribute('data-pick-ach-student');
+          const picked = candidates.find((x) => String(x.id) === String(pickedId));
+          if (picked) {
+            closeAch(false);
+            if (typeof onStudentSelected === 'function') onStudentSelected(picked);
+          }
+        };
+      });
+    }
+
+    function processCode(raw, fromManual = false) {
+      const clean = String(raw || '').trim();
+      if (!clean) return;
+      const now = Date.now();
+      if (!fromManual && now - lastScanAt < 1200) return;
+      lastScanAt = now;
+
+      const res = Api.resolveStudentBarcodeResult(clean, students);
+      if (res.status === 'matched') {
+        Api.playDistinctFeedback({
+          kind: 'hadir',
+          key: res.student.id,
+          name: res.student.name,
+          soundEnabled: true,
+          voiceEnabled: false,
+        });
+        closeAch(false);
+        if (typeof onStudentSelected === 'function') onStudentSelected(res.student);
+      } else if (res.status === 'multiple') {
+        setError('');
+        showCandidates(res.studentName, res.candidates);
+      } else {
+        showCandidates('', []);
+        setError(res.reason || 'QR santri tidak ditemukan.');
+        if (fromManual) {
+          Api.playDistinctFeedback({ kind: 'unknown', key: clean, soundEnabled: true, voiceEnabled: false });
+        }
+      }
+    }
+
+    function drawGuide(video, canvas) {
+      if (!canvas || !video) return;
+      const w = canvas.clientWidth || window.innerWidth;
+      const h = canvas.clientHeight || window.innerHeight;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, w, h);
+      const box = Math.min(w, h) * 0.62;
+      const left = (w - box) / 2;
+      const top = (h - box) / 2;
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(left, top, box, box);
+    }
+
+    async function achLoop() {
+      if (!achActive) return;
+      const video = document.getElementById('ach-scanner-video');
+      const canvas = document.getElementById('ach-scanner-canvas');
+      if (video && video.readyState >= 2) {
+        try {
+          if (achDetector) {
+            const found = await achDetector.detect(video);
+            if (found && found.length) {
+              processCode(found[0].rawValue, false);
+            }
+          } else if (typeof window.jsQR === 'function') {
+            if (!achCanvas) {
+              achCanvas = document.createElement('canvas');
+              achCtx = achCanvas.getContext('2d', { willReadFrequently: true });
+            }
+            const vw = video.videoWidth;
+            const vh = video.videoHeight;
+            if (vw > 0 && vh > 0) {
+              const scale = Math.min(1, 640 / vw);
+              achCanvas.width = Math.floor(vw * scale);
+              achCanvas.height = Math.floor(vh * scale);
+              achCtx.drawImage(video, 0, 0, achCanvas.width, achCanvas.height);
+              const imgData = achCtx.getImageData(0, 0, achCanvas.width, achCanvas.height);
+              const qr = window.jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'dontInvert' });
+              if (qr && qr.data) {
+                processCode(qr.data, false);
+              }
+            }
+          }
+        } catch (_) {}
+        drawGuide(video, canvas);
+      }
+      if (achActive) achRafId = requestAnimationFrame(achLoop);
+    }
+
+    async function startAchCam() {
+      stopAchCam();
+      const statusEl = document.getElementById('ach-cam-status');
+      const video = document.getElementById('ach-scanner-video');
+      if (!video) return;
+
+      achDetector = null;
+      if ('BarcodeDetector' in window) {
+        try {
+          achDetector = new window.BarcodeDetector({
+            formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'data_matrix'],
+          });
+        } catch (_) {
+          achDetector = null;
+        }
+      }
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (statusEl) statusEl.textContent = 'Kamera tidak tersedia — gunakan input Manual/USB di bawah.';
+        return;
+      }
+
+      try {
+        achStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: achFacing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+        video.srcObject = achStream;
+        await video.play();
+        if (statusEl) {
+          statusEl.textContent = achDetector
+            ? 'Detail nilai Pra & Utama otomatis tampil (QR + Barcode)'
+            : typeof window.jsQR === 'function'
+            ? 'Detail nilai Pra & Utama otomatis tampil (Kamera QR)'
+            : 'Kamera aktif • Gunakan input Manual/USB';
+        }
+        achRafId = requestAnimationFrame(achLoop);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Kamera tidak tersedia (${err.message}). Gunakan input Manual/USB.`;
+      }
+    }
+
+    const existing = document.getElementById('achievement-scanner-modal-root');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'achievement-scanner-modal-root';
+    modal.className = 'scanner-modal';
+    modal.innerHTML = `
+      <div class="scanner-stage">
+        <video id="ach-scanner-video" class="scanner-video" playsinline muted></video>
+        <canvas id="ach-scanner-canvas" class="scanner-canvas"></canvas>
+
+        <div class="scanner-hud-top">
+          <div class="scanner-pill row-between">
+            <div style="min-width:0;">
+              <div style="font-weight:900;font-size:15px;">📷 Deteksi Perolehan QR Santri</div>
+              <div id="ach-cam-status" style="font-size:11px;color:#94a3b8;">Membuka kamera...</div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn btn-sm" id="ach-torch-btn" title="Flash">🔦 Flash</button>
+              <button type="button" class="btn btn-sm" id="ach-flip-btn" title="Ganti Kamera">🔄 Kamera</button>
+              <button type="button" class="btn btn-sm btn-danger" id="ach-close-btn">✕ Tutup</button>
+            </div>
+          </div>
+
+          <form id="ach-manual-form" class="scanner-pill row" style="flex-wrap:nowrap;">
+            <input id="ach-manual-input" class="input" placeholder="Tempel QR / SNT-ID / ID / Nama Santri lalu Enter..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary">Cek</button>
+          </form>
+        </div>
+
+        <div class="scanner-hud-bottom">
+          <div id="ach-ambiguous-wrap"></div>
+          <div id="ach-scan-status-box" class="scanner-pill">
+            <div style="font-size:12px;color:#e2e8f0;text-align:center;">Arahkan kamera ke QR Kartu Ujian / Kartu Barcode Santri untuk melihat rincian perolehan Fase Pra, Utama, dan Remidi.</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(modal);
+
+    document.getElementById('ach-close-btn').onclick = () => closeAch(true);
+    document.getElementById('ach-flip-btn').onclick = () => {
+      achFacing = achFacing === 'environment' ? 'user' : 'environment';
+      achTorch = false;
+      startAchCam();
+    };
+    document.getElementById('ach-torch-btn').onclick = async () => {
+      const track = achStream?.getVideoTracks?.()[0];
+      if (!track || typeof track.applyConstraints !== 'function') return;
+      try {
+        achTorch = !achTorch;
+        await track.applyConstraints({ advanced: [{ torch: achTorch }] });
+        document.getElementById('ach-torch-btn').classList.toggle('btn-warning', achTorch);
+      } catch (_) {
+        achTorch = false;
+      }
+    };
+
+    const form = document.getElementById('ach-manual-form');
+    const inp = document.getElementById('ach-manual-input');
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const val = inp.value.trim();
+      if (!val) return;
+      processCode(val, true);
+    };
+
+    startAchCam();
+  }
+
+  return { open, close, openAchievementScanner };
 })();

@@ -80,6 +80,7 @@ window.PumpaktabCoreViews = (function () {
             <div class="card-sub">${analytics.totalStudents} Santri • Semester ${esc(semester)} • ${esc(analytics.examKind.label)}</div>
           </div>
           <div class="row no-print">
+            <button class="btn btn-sm" data-action="open-achievement-qr" title="Scan QR Deteksi Perolehan Santri">📷 QR Santri</button>
             <button class="btn btn-sm btn-primary" data-action="go-tab" data-value="agenda">📷 Scan Absen</button>
             <button class="btn btn-sm" data-action="print-page">🖨️ Cetak</button>
           </div>
@@ -136,7 +137,7 @@ window.PumpaktabCoreViews = (function () {
               <div class="row-between">
                 <div>
                   <h3 class="card-title">Evaluasi ${isMuh ? 'Muhafadzoh Utama' : 'Taftisy Utama'} & Remidi</h3>
-                  <div class="card-sub">Filter: ${esc(Api.REMIDI_FILTERS.find((x) => x.key === remidiFilter)?.label || '')} • Peserta remidi: santri R (Rodi') & Naqish</div>
+                  <div class="card-sub">Filter: ${esc(Api.REMIDI_FILTERS.find((x) => x.key === remidiFilter)?.label || '')} • Peserta remidi: santri Rodi' (R), Naqish & Ghoib</div>
                 </div>
                 <span class="badge badge-success" style="font-size:12px;padding:6px 10px;">Akhir ${rem.finalSuccessRate}%</span>
               </div>
@@ -307,7 +308,7 @@ window.PumpaktabCoreViews = (function () {
     const gender = state.ui.nilaiGender || 'Putra';
     const semester = state.ui.nilaiSemester || '1';
     const onlyNeedRemidi = state.ui.nilaiOnlyRemidi !== false;
-    const isUtamaGroup = examKind.phase === 'utama';
+    const useReguFilter = examKind.key === 'utama_muhafadzoh';
     const isRemidi = examKind.isRemidi;
     const isTaftisy = !examKind.isMuhafadzoh;
     const phase = examKind.phase;
@@ -326,7 +327,7 @@ window.PumpaktabCoreViews = (function () {
     const selectedClass = availableClasses.includes(state.ui.nilaiClass) ? state.ui.nilaiClass : 'Semua Kelas';
 
     let displayStudents = [];
-    if (isUtamaGroup) {
+    if (useReguFilter) {
       const idx = Math.max(0, (parseInt(selectedRegu.replace('Regu ', ''), 10) || 1) - 1);
       const start = idx * studentLimit;
       displayStudents = genderStudents.slice(start, start + studentLimit);
@@ -337,7 +338,7 @@ window.PumpaktabCoreViews = (function () {
     }
 
     return {
-      examKind, gender, semester, onlyNeedRemidi, isUtamaGroup, isRemidi, isTaftisy, phase,
+      examKind, gender, semester, onlyNeedRemidi, useReguFilter, isRemidi, isTaftisy, phase,
       genderStudents, remidiScope, availableClasses, availableRegus, studentLimit, selectedRegu, selectedClass, displayStudents,
     };
   }
@@ -345,7 +346,7 @@ window.PumpaktabCoreViews = (function () {
   function renderPenilaian(state) {
     const scope = computePenilaianScope(state);
     state._penilaianScope = scope;
-    const { examKind, gender, semester, onlyNeedRemidi, isUtamaGroup, isRemidi, isTaftisy, phase, remidiScope, availableClasses, availableRegus, studentLimit, selectedRegu, selectedClass, displayStudents } = scope;
+    const { examKind, gender, semester, onlyNeedRemidi, useReguFilter, isRemidi, isTaftisy, phase, remidiScope, availableClasses, availableRegus, studentLimit, selectedRegu, selectedClass, displayStudents } = scope;
 
     const examPhaseData = state.db.examData?.[phase] || { scores: {}, checks: {} };
     const uniqueTypes = [...new Set(displayStudents.map((s) => Api.getStudentTypeKey(s, state.taftisyCurriculum)))];
@@ -379,10 +380,10 @@ window.PumpaktabCoreViews = (function () {
         }
 
         <div>
-          <label class="label">${isUtamaGroup ? `Pilih Regu (${studentLimit} santri/regu)` : 'Filter Kelas'}</label>
-          <select class="input" data-change="${isUtamaGroup ? 'set-nilai-regu' : 'set-nilai-class'}">
-            ${(isUtamaGroup ? availableRegus : availableClasses)
-              .map((opt) => `<option value="${esc(opt)}" ${(isUtamaGroup ? selectedRegu : selectedClass) === opt ? 'selected' : ''}>${esc(opt)}</option>`)
+          <label class="label">${useReguFilter ? `Pilih Regu (${studentLimit} santri/regu)` : 'Filter Kelas'}</label>
+          <select class="input" data-change="${useReguFilter ? 'set-nilai-regu' : 'set-nilai-class'}">
+            ${(useReguFilter ? availableRegus : availableClasses)
+              .map((opt) => `<option value="${esc(opt)}" ${(useReguFilter ? selectedRegu : selectedClass) === opt ? 'selected' : ''}>${esc(opt)}</option>`)
               .join('')}
           </select>
         </div>
@@ -478,7 +479,7 @@ window.PumpaktabCoreViews = (function () {
                     </div>`;
                 })
                 .join('')
-            : `<div class="card" style="color:var(--muted);font-size:13px;">${isRemidi && onlyNeedRemidi ? "Tidak ada peserta remidi pada filter ini. Peserta remidi hanya santri berpredikat Rodi' (R) atau Naqish pada ujian Utama." : 'Belum ada daftar santri untuk kategori ini.'}</div>`
+            : `<div class="card" style="color:var(--muted);font-size:13px;">${isRemidi && onlyNeedRemidi ? "Tidak ada peserta remidi pada filter ini. Peserta remidi adalah santri berpredikat Rodi' (R), Naqish, atau Ghoib pada ujian Utama." : 'Belum ada daftar santri untuk kategori ini.'}</div>`
         }
       </div>
     `;
@@ -552,9 +553,12 @@ window.PumpaktabCoreViews = (function () {
 
     return `
       <div class="card card-accent col" style="gap:10px;">
-        <div>
-          <h3 class="card-title">🎓 Data Perolehan Santri</h3>
-          <div class="card-sub">${list.length} santri ditampilkan • Fase ${esc(phase === 'gabungan' ? 'AKHIR (UTAMA+REMIDI)' : phase.toUpperCase())}</div>
+        <div class="row-between">
+          <div>
+            <h3 class="card-title">🎓 Data Perolehan Santri</h3>
+            <div class="card-sub">${list.length} santri ditampilkan • Fase ${esc(phase === 'gabungan' ? 'AKHIR (UTAMA+REMIDI)' : phase.toUpperCase())}</div>
+          </div>
+          <button class="btn btn-primary no-print" data-action="open-achievement-qr">📷 Scan QR</button>
         </div>
 
         <input class="input no-print" placeholder="Cari nama santri atau kelas..." value="${esc(state.ui.dataSearch || '')}" data-input="data-search" />
@@ -594,7 +598,7 @@ window.PumpaktabCoreViews = (function () {
                 .map((row) => {
                   const tafColor = row.predikat === 'Tam' ? 'var(--success)' : row.predikat === 'Naqish' ? 'var(--warning)' : 'var(--muted)';
                   return `
-                    <div class="card col" style="gap:6px;padding:13px 14px;">
+                    <div class="student-click-card col" style="gap:6px;" data-action="open-student-achievement" data-id="${esc(row.student.id)}">
                       <div class="row-between">
                         <div>
                           <strong style="font-size:14px;">${esc(row.student.name)}</strong>
@@ -602,12 +606,12 @@ window.PumpaktabCoreViews = (function () {
                         </div>
                         <div class="row-nowrap">
                           <span class="badge badge-info">Muh: ${esc(row.hafalan)} (${esc(row.bayan)})</span>
-                          <button class="btn btn-sm no-print" data-action="show-student-qr" data-id="${esc(row.student.id)}">🪪</button>
+                          <button class="btn btn-sm no-print" data-action="show-student-qr" data-id="${esc(row.student.id)}" title="Kartu QR Santri">🪪</button>
                         </div>
                       </div>
                       <div class="row-between" style="font-size:12px;">
                         <strong style="color:${tafColor};">Taftisy: ${esc(row.predikat)}</strong>
-                        ${row.predikat === 'Naqish' ? `<span style="color:var(--danger);font-size:11px;">Kurang: ${esc(row.missing)}</span>` : ''}
+                        ${row.predikat === 'Naqish' ? `<span style="color:var(--danger);font-size:11px;">Kurang: ${esc(row.missing)}</span>` : '<span style="color:var(--muted);font-size:11px;">Ketuk untuk detail Pra & Utama →</span>'}
                       </div>
                     </div>`;
                 })

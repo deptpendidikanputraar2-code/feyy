@@ -1769,6 +1769,289 @@ object PdfService {
         return outFile
     }
 
+    fun generateStudentAchievementDetailPdf(
+        context: Context,
+        student: StudentItem,
+        scoresMap: Map<String, Map<String, ExamScoreValue>>,
+        checksMap: Map<String, Map<String, Map<String, Boolean>>>,
+        taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM,
+        blangkoLogoPath: String? = null
+    ): File {
+        val doc = PdfDocument()
+        val pageWidth = 595
+        val pageHeight = 842
+        val marginX = 34f
+        val contentW = pageWidth - marginX * 2f
+
+        val curriculum = taftisyCurriculum[student.type].orEmpty()
+        val praScore = scoresMap["pra"]?.get(student.id)
+        val praChecks = checksMap["pra"]?.get(student.id).orEmpty()
+        val utamaScore = scoresMap["utama"]?.get(student.id)
+        val utamaChecks = checksMap["utama"]?.get(student.id).orEmpty()
+        val remidiScore = scoresMap["remidi"]?.get(student.id)
+        val remidiChecks = checksMap["remidi"]?.get(student.id).orEmpty()
+
+        val needRemidiMuh = com.example.domain.DashboardAnalyticsEngine.isMuhafadzohRemidiParticipant(utamaScore?.bayan)
+        val needRemidiTaf = com.example.domain.DashboardAnalyticsEngine.isTaftisyRemidiParticipant(student, utamaChecks, taftisyCurriculum)
+        val isRemidiParticipant = needRemidiMuh || needRemidiTaf
+
+        val remidiReasons = buildList {
+            if (needRemidiMuh) {
+                val b = utamaScore?.bayan?.trim()?.uppercase().orEmpty()
+                add("Muhafadzoh Utama (${if (b == "R") "Rodi'" else "Ghoib"})")
+            }
+            if (needRemidiTaf) {
+                val reason = if (utamaChecks.isEmpty()) "Ghoib" else "Naqish"
+                add("Taftisy Utama ($reason)")
+            }
+        }
+
+        val mergedRemidiChecks = utamaChecks.toMutableMap().apply {
+            remidiChecks.forEach { (k, v) -> if (v) put(k, true) }
+        }
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B4F3A")
+            textSize = 14.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569")
+            textSize = 9.2f
+            textAlign = Paint.Align.CENTER
+        }
+        val sectionTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 10f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569")
+            textSize = 9.2f
+        }
+        val boldPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 10f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1E293B")
+            textSize = 9.4f
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 0.9f
+        }
+        val softBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F8FAFC")
+            style = Paint.Style.FILL
+        }
+
+        val genDate = SimpleDateFormat("dd MMMM yyyy, HH:mm", Locale("id", "ID")).format(Date())
+        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+
+        var pageNum = 1
+        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+        var canvas = page.canvas
+        canvas.drawColor(Color.WHITE)
+
+        if (kopLogo != null) {
+            canvas.drawBitmap(kopLogo, null, RectF(marginX, 24f, marginX + 42f, 66f), null)
+        }
+        canvas.drawText("LAPORAN DETAIL PEROLEHAN SANTRI PUMPAKTAB", pageWidth / 2f + 12f, 40f, titlePaint)
+        canvas.drawText("Rincian Lengkap Fase Pra, Fase Utama, dan Hasil Remidi", pageWidth / 2f + 12f, 54f, subPaint)
+        canvas.drawText("Dicetak: $genDate", pageWidth / 2f + 12f, 66f, subPaint)
+
+        val greenRule = Paint().apply { color = Color.parseColor("#0B4F3A"); strokeWidth = 2f }
+        canvas.drawLine(marginX, 74f, pageWidth - marginX, 74f, greenRule)
+
+        var y = 88f
+
+        // Identity Box
+        val idBoxH = 62f
+        canvas.drawRoundRect(RectF(marginX, y, pageWidth - marginX, y + idBoxH), 10f, 10f, softBgPaint)
+        canvas.drawRoundRect(RectF(marginX, y, pageWidth - marginX, y + idBoxH), 10f, 10f, borderPaint)
+        val nameTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 13f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        canvas.drawText(student.name, marginX + 14f, y + 22f, nameTitlePaint)
+        canvas.drawText(
+            "ID Santri: ${student.id}   •   Kelas: ${student.classId}   •   Gender: ${student.gender}   •   Tipe Kurikulum: ${student.type}",
+            marginX + 14f,
+            y + 40f,
+            labelPaint
+        )
+        val statusText = if (isRemidiParticipant) {
+            "STATUS: PESERTA REMIDI — Wajib: ${remidiReasons.joinToString(" & ")}"
+        } else {
+            "STATUS: TUNTAS UJIAN UTAMA (Muhafadzoh & Taftisy Utama lulus)"
+        }
+        val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (isRemidiParticipant) Color.parseColor("#B45309") else Color.parseColor("#047857")
+            textSize = 9.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        canvas.drawText(statusText.take(92), marginX + 14f, y + 54f, statusPaint)
+        y += idBoxH + 14f
+
+        fun ensureSpace(needed: Float) {
+            if (y + needed > pageHeight - 36f) {
+                doc.finishPage(page)
+                pageNum++
+                page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+                canvas = page.canvas
+                canvas.drawColor(Color.WHITE)
+                y = 36f
+            }
+        }
+
+        fun drawPhaseSection(
+            headerTitle: String,
+            headerColorHex: String,
+            scoreValue: ExamScoreValue?,
+            checks: Map<String, Boolean>,
+            treatEmptyAsGhoib: Boolean,
+            emptySubtitle: String = "Belum dinilai"
+        ) {
+            val bayanRaw = scoreValue?.bayan?.trim()?.uppercase().orEmpty()
+            val scoreRaw = scoreValue?.score?.trim().orEmpty()
+            val bayanFull = when (bayanRaw) {
+                "J" -> "Jayyid (J)"
+                "M" -> "Mutawasit (M)"
+                "R" -> "Rodi' (R)"
+                "G" -> "Ghoib (G)"
+                else -> if (treatEmptyAsGhoib) "Ghoib (Belum Ujian)" else emptySubtitle
+            }
+            val hafalanText = if (bayanRaw == "G" || scoreRaw.isBlank()) "-" else scoreRaw
+
+            val checkedCount = curriculum.count { checks[it] == true }
+            val missingBooks = curriculum.filter { checks[it] != true }
+            val tafStatus = when {
+                checks.isEmpty() -> if (treatEmptyAsGhoib) "Ghoib" else emptySubtitle
+                curriculum.isNotEmpty() && checkedCount == curriculum.size -> "Tam"
+                else -> "Naqish ($checkedCount/${curriculum.size})"
+            }
+
+            val kitabDetailStr = if (curriculum.isEmpty()) {
+                "Tidak ada daftar kitab terdaftar untuk tipe ${student.type}."
+            } else {
+                curriculum.joinToString("   |   ") { book ->
+                    val mark = if (checks[book] == true) "[✓]" else "[✕]"
+                    "$mark $book"
+                }
+            }
+            val kitabLayout = StaticLayout.Builder
+                .obtain(kitabDetailStr, 0, kitabDetailStr.length, bodyPaint, (contentW - 28f).toInt().coerceAtLeast(200))
+                .setLineSpacing(2f, 1.15f)
+                .build()
+
+            val missingLine = if (checks.isNotEmpty() && missingBooks.isNotEmpty()) {
+                "Kitab kurang: ${missingBooks.joinToString(", ")}"
+            } else ""
+            val missingLayout = if (missingLine.isNotBlank()) {
+                StaticLayout.Builder
+                    .obtain(missingLine, 0, missingLine.length, boldPaint, (contentW - 28f).toInt().coerceAtLeast(200))
+                    .build()
+            } else null
+
+            val headerH = 24f
+            val bodyH = 66f + kitabLayout.height + (missingLayout?.height?.plus(8f) ?: 0f)
+            val totalH = headerH + bodyH
+            ensureSpace(totalH + 14f)
+
+            val headerBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(headerColorHex)
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(RectF(marginX, y, pageWidth - marginX, y + totalH), 10f, 10f, softBgPaint)
+            canvas.drawRoundRect(RectF(marginX, y, pageWidth - marginX, y + headerH), 10f, 10f, headerBg)
+            canvas.drawRect(marginX, y + headerH - 8f, pageWidth - marginX, y + headerH, headerBg)
+            canvas.drawRoundRect(RectF(marginX, y, pageWidth - marginX, y + totalH), 10f, 10f, borderPaint)
+            canvas.drawText(headerTitle, marginX + 12f, y + 16f, sectionTitlePaint)
+
+            var cy = y + headerH + 18f
+            canvas.drawText("Muhafadzoh :", marginX + 14f, cy, labelPaint)
+            canvas.drawText("Hafalan $hafalanText  •  Al-Bayan: $bayanFull", marginX + 94f, cy, boldPaint)
+            cy += 18f
+            canvas.drawText("Taftisy Kitab :", marginX + 14f, cy, labelPaint)
+            canvas.drawText(
+                "Tuntas ${if (checks.isEmpty()) 0 else checkedCount}/${curriculum.size} kitab  •  Status: $tafStatus",
+                marginX + 94f,
+                cy,
+                boldPaint
+            )
+            cy += 14f
+
+            canvas.save()
+            canvas.translate(marginX + 14f, cy)
+            kitabLayout.draw(canvas)
+            canvas.restore()
+            cy += kitabLayout.height + 6f
+
+            if (missingLayout != null) {
+                val warnPaint = TextPaint(boldPaint).apply { color = Color.parseColor("#B91C1C") }
+                val warnLayout = StaticLayout.Builder
+                    .obtain(missingLine, 0, missingLine.length, warnPaint, (contentW - 28f).toInt().coerceAtLeast(200))
+                    .build()
+                canvas.save()
+                canvas.translate(marginX + 14f, cy)
+                warnLayout.draw(canvas)
+                canvas.restore()
+            }
+
+            y += totalH + 12f
+        }
+
+        drawPhaseSection(
+            headerTitle = "FASE PRA (Pra Muhafadzoh & Pra Taftisy)",
+            headerColorHex = "#0369A1",
+            scoreValue = praScore,
+            checks = praChecks,
+            treatEmptyAsGhoib = false
+        )
+
+        drawPhaseSection(
+            headerTitle = "FASE UTAMA (Muhafadzoh & Taftisy Utama)",
+            headerColorHex = "#0B4F3A",
+            scoreValue = utamaScore,
+            checks = utamaChecks,
+            treatEmptyAsGhoib = true
+        )
+
+        drawPhaseSection(
+            headerTitle = "HASIL REMIDI (Perbaikan Ujian Utama)",
+            headerColorHex = "#B45309",
+            scoreValue = remidiScore,
+            checks = if (remidiChecks.isEmpty()) emptyMap() else mergedRemidiChecks,
+            treatEmptyAsGhoib = false,
+            emptySubtitle = if (isRemidiParticipant) "Belum ada catatan nilai remidi" else "Tidak perlu remidi"
+        )
+
+        val footPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#64748B")
+            textSize = 8.2f
+        }
+        canvas.drawText(
+            "Dokumen resmi hasil deteksi QR PUMPAKTAB • Peserta remidi mencakup santri Rodi' (R), Naqish, dan Ghoib pada Ujian Utama.",
+            marginX,
+            pageHeight - 22f,
+            footPaint
+        )
+
+        kopLogo?.recycle()
+        doc.finishPage(page)
+
+        val safeName = student.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(26).ifBlank { student.id }
+        val outFile = File(getExportsDir(context), "Perolehan_${safeName}_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(outFile).use { doc.writeTo(it) }
+        doc.close()
+        return outFile
+    }
+
     fun openPdfFile(context: Context, file: File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_VIEW).apply {

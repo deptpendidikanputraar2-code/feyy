@@ -15,6 +15,7 @@ const STORAGE_KEYS = {
   THEME: 'pumpaktab_pwa_theme_preset_v2',
   VISUAL: 'pumpaktab_pwa_visual_assets_v1',
   READ_NOTIFS: 'pumpaktab_pwa_read_notifs_v1',
+  BIOMETRIC: 'pumpaktab_pwa_biometric_v1',
 };
 
 const ROLES = ['Admin', 'Penyimak', 'Korektor', 'Panitia', 'Wali Kelas'];
@@ -268,7 +269,7 @@ function isMuhafadzohPassed(bayan) {
 }
 
 function isMuhafadzohRemidiParticipant(bayan) {
-  return String(bayan || '').trim().toUpperCase() === 'R';
+  return !isMuhafadzohPassed(bayan);
 }
 
 function isTaftisyPassed(student, checks, curriculum = CURRICULUM) {
@@ -279,7 +280,8 @@ function isTaftisyPassed(student, checks, curriculum = CURRICULUM) {
 
 function isTaftisyRemidiParticipant(student, checks, curriculum = CURRICULUM) {
   const curr = curriculum[getStudentTypeKey(student, curriculum)] || [];
-  if (!curr.length || !checks || !Object.keys(checks).length) return false;
+  if (!curr.length) return false;
+  if (!checks || !Object.keys(checks).length) return true;
   return curr.filter((subj) => checks[subj] === true).length < curr.length;
 }
 
@@ -798,31 +800,72 @@ function buildOfficerQrPayload(officer) {
   return `PUMPAKTAB|ABSENSI|${officer.id}|${officer.officerName}|${officer.dutyRole}|${officer.phase}|${officer.classOrRegu}`;
 }
 
-function resolveStudentBarcode(rawCode, students) {
+function resolveStudentBarcodeResult(rawCode, students, activeClassFilter = 'Semua Kelas') {
   const trimmed = String(rawCode || '').trim();
-  if (!trimmed) return null;
+  if (!trimmed) return { status: 'not_found', rawText: rawCode, reason: 'Barcode kosong.' };
   const list = students || [];
+
+  // 1. Format resmi PUMPAKTAB|SANTRI|<id>|<name>|<class>|<gender>
   if (/^PUMPAKTAB\|SANTRI\|/i.test(trimmed)) {
     const parts = trimmed.split('|');
     const id = (parts[2] || '').trim();
     const name = (parts[3] || '').trim();
-    return (
-      list.find((s) => String(s.id).trim().toLowerCase() === id.toLowerCase()) ||
-      list.find((s) => String(s.name).trim().toLowerCase() === name.toLowerCase()) ||
-      null
-    );
+    const cls = (parts[4] || '').trim();
+    if (id) {
+      const byId = list.find((s) => String(s.id).trim().toLowerCase() === id.toLowerCase());
+      if (byId) return { status: 'matched', student: byId };
+    }
+    if (name) {
+      const matches = list.filter(
+        (s) =>
+          String(s.name).trim().toLowerCase() === name.toLowerCase() &&
+          (!cls || String(s.classId).trim().toLowerCase() === cls.toLowerCase())
+      );
+      if (matches.length === 1) return { status: 'matched', student: matches[0] };
+      if (matches.length > 1) return { status: 'multiple', studentName: name, candidates: matches };
+    }
+    return { status: 'not_found', rawText: trimmed, reason: `Santri '${name || id}' tidak ditemukan.` };
   }
-  let candidateId = trimmed;
-  if (/^SNT[-:]/i.test(trimmed)) candidateId = trimmed.replace(/^SNT[-:]/i, '').trim();
-  else if (/^PUMPAKTAB:SANTRI:/i.test(trimmed)) candidateId = trimmed.replace(/^PUMPAKTAB:SANTRI:/i, '').trim();
+
+  // 2. Format ringkas SNT-<id>, PUMPAKTAB:SANTRI:<id>, atau JSON
+  let compactId = '';
+  if (/^SNT[-:]/i.test(trimmed)) compactId = trimmed.replace(/^SNT[-:]/i, '').trim();
+  else if (/^PUMPAKTAB:SANTRI:/i.test(trimmed)) compactId = trimmed.replace(/^PUMPAKTAB:SANTRI:/i, '').trim();
   else if (trimmed.startsWith('{')) {
-    try { const obj = JSON.parse(trimmed); candidateId = String(obj.studentId || obj.id || '').trim(); } catch (_) {}
+    try {
+      const obj = JSON.parse(trimmed);
+      compactId = String(obj.studentId || obj.id || '').trim();
+    } catch (_) {}
   }
-  return (
-    list.find((s) => String(s.id).trim().toLowerCase() === candidateId.toLowerCase()) ||
-    list.find((s) => String(s.name).trim().toLowerCase() === trimmed.toLowerCase()) ||
-    null
-  );
+  if (compactId) {
+    const byCompact = list.find((s) => String(s.id).trim().toLowerCase() === compactId.toLowerCase());
+    if (byCompact) return { status: 'matched', student: byCompact };
+  }
+
+  // 3. Kecocokan langsung ID santri
+  const byDirectId = list.find((s) => String(s.id).trim().toLowerCase() === trimmed.toLowerCase());
+  if (byDirectId) return { status: 'matched', student: byDirectId };
+
+  // 4. Kecocokan nama santri (dengan disambiguasi jika lebih dari 1)
+  const byName = list.filter((s) => String(s.name).trim().toLowerCase() === trimmed.toLowerCase());
+  if (byName.length) {
+    const scoped =
+      activeClassFilter === 'Semua Kelas'
+        ? byName
+        : byName.filter((s) => String(s.classId).trim().toLowerCase() === String(activeClassFilter).trim().toLowerCase());
+    const finalMatches = scoped.length ? scoped : byName;
+    if (finalMatches.length === 1) return { status: 'matched', student: finalMatches[0] };
+    return { status: 'multiple', studentName: trimmed, candidates: finalMatches };
+  }
+
+  return { status: 'not_found', rawText: trimmed, reason: `Barcode '${trimmed}' tidak terdaftar di data santri.` };
+}
+
+function resolveStudentBarcode(rawCode, students) {
+  const res = resolveStudentBarcodeResult(rawCode, students);
+  if (res.status === 'matched') return res.student;
+  if (res.status === 'multiple' && res.candidates.length) return res.candidates[0];
+  return null;
 }
 
 function resolveOfficerQr(rawCode, officers) {
@@ -1017,14 +1060,43 @@ function saveOfflineQueue(queue) {
   try { localStorage.setItem(STORAGE_KEYS.QUEUE, JSON.stringify(queue)); } catch (_) {}
 }
 
+function normalizeDatabasePayload(raw) {
+  const d = raw && typeof raw === 'object' ? raw : {};
+  const ex = d.examData && typeof d.examData === 'object' ? d.examData : {};
+  const normPhase = (p) => ({
+    scores: p && p.scores && typeof p.scores === 'object' ? p.scores : {},
+    checks: p && p.checks && typeof p.checks === 'object' ? p.checks : {},
+  });
+  return {
+    students: Array.isArray(d.students) ? d.students : [],
+    users: d.users && typeof d.users === 'object' ? d.users : {},
+    userProfiles: Array.isArray(d.userProfiles) ? d.userProfiles : [],
+    examData: {
+      pra: normPhase(ex.pra),
+      utama: normPhase(ex.utama),
+      remidi: normPhase(ex.remidi),
+    },
+    settings: d.settings && typeof d.settings === 'object' ? d.settings : {},
+    feedData: Array.isArray(d.feedData) ? d.feedData : [],
+    suratData: Array.isArray(d.suratData) ? d.suratData : [],
+    pengingatSuratData: Array.isArray(d.pengingatSuratData) ? d.pengingatSuratData : [],
+    jadwalUjianData: Array.isArray(d.jadwalUjianData) ? d.jadwalUjianData : [],
+    petugasUjianData: Array.isArray(d.petugasUjianData) ? d.petugasUjianData : [],
+    absensiPetugasData: Array.isArray(d.absensiPetugasData) ? d.absensiPetugasData : [],
+    juknisData: Array.isArray(d.juknisData) ? d.juknisData : [],
+    keuanganData: Array.isArray(d.keuanganData) ? d.keuanganData : [],
+  };
+}
+
 async function fetchDatabase() {
   const url = `${getApiUrl()}?action=getData&t=${Date.now()}`;
   const res = await fetch(url, { method: 'GET', redirect: 'follow' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data || typeof data !== 'object') throw new Error('Respon server tidak valid');
-  saveCachedDatabase(data);
-  return data;
+  const normalized = normalizeDatabasePayload(data);
+  saveCachedDatabase(normalized);
+  return normalized;
 }
 
 async function postAction(action, payload, { queueOnFailure = true } = {}) {
@@ -1074,6 +1146,290 @@ function fileToBase64DataUrl(file) {
     reader.onerror = () => reject(new Error('Gagal membaca file'));
     reader.readAsDataURL(file);
   });
+}
+
+// =========================================================================
+// AUTENTIKASI BIOMETRIK PWA (WebAuthn Platform Authenticator — Parity APK)
+// =========================================================================
+function bytesToBase64Url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(b64url) {
+  const pad = '='.repeat((4 - (b64url.length % 4)) % 4);
+  const b64 = (b64url + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function isBiometricSupported() {
+  try {
+    if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) return false;
+    if (typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+      return await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+function getBiometricState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.BIOMETRIC);
+    const obj = raw ? JSON.parse(raw) : null;
+    if (obj && obj.credentialId && obj.accountKey) return obj;
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function disableBiometric() {
+  try {
+    localStorage.removeItem(STORAGE_KEYS.BIOMETRIC);
+  } catch (_) {}
+}
+
+async function enrollBiometric(session) {
+  if (!session || !session.accountKey) throw new Error('Sesi pengguna tidak valid.');
+  const supported = await isBiometricSupported();
+  if (!supported) {
+    throw new Error('Perangkat atau browser ini belum mendukung autentikasi biometrik (Sidik Jari / Face ID / Windows Hello).');
+  }
+  const challenge = new Uint8Array(32);
+  window.crypto.getRandomValues(challenge);
+  const userIdBytes = new TextEncoder().encode(String(session.accountKey).slice(0, 60));
+
+  const cred = await navigator.credentials.create({
+    publicKey: {
+      challenge,
+      rp: { name: 'PUMPAKTAB' },
+      user: {
+        id: userIdBytes,
+        name: String(session.accountKey),
+        displayName: String(session.displayName || session.accountKey),
+      },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 },
+        { type: 'public-key', alg: -257 },
+      ],
+      authenticatorSelection: {
+        authenticatorAttachment: 'platform',
+        userVerification: 'required',
+        residentKey: 'preferred',
+      },
+      timeout: 60000,
+      attestation: 'none',
+    },
+  });
+
+  if (!cred || !cred.rawId) throw new Error('Registrasi biometrik dibatalkan.');
+
+  const record = {
+    credentialId: bytesToBase64Url(cred.rawId),
+    accountKey: session.accountKey,
+    displayName: session.displayName || session.accountKey,
+    role: session.role || 'Panitia',
+    photoUrl: session.photoUrl || '',
+    enrolledAt: Date.now(),
+  };
+  localStorage.setItem(STORAGE_KEYS.BIOMETRIC, JSON.stringify(record));
+  return record;
+}
+
+async function authenticateBiometric() {
+  const enrolled = getBiometricState();
+  if (!enrolled) throw new Error('Biometrik belum diaktifkan di perangkat ini.');
+  const supported = await isBiometricSupported();
+  if (!supported) throw new Error('Biometrik tidak tersedia pada browser ini.');
+
+  const challenge = new Uint8Array(32);
+  window.crypto.getRandomValues(challenge);
+
+  const assertion = await navigator.credentials.get({
+    publicKey: {
+      challenge,
+      allowCredentials: [
+        {
+          id: base64UrlToBytes(enrolled.credentialId),
+          type: 'public-key',
+          transports: ['internal'],
+        },
+      ],
+      userVerification: 'required',
+      timeout: 60000,
+    },
+  });
+
+  if (!assertion) throw new Error('Verifikasi biometrik gagal.');
+  return enrolled;
+}
+
+// =========================================================================
+// BAGIKAN / UNDUH KARTU QR PNG (100% OFFLINE CANVAS — PARITY APK)
+// =========================================================================
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+async function generateQrCardPngBlob({
+  title = 'KARTU QR SANTRI',
+  subtitle = 'PUMPAKTAB',
+  payload = 'PUMPAKTAB',
+  name = '',
+  meta = '',
+  codeLabel = '',
+  footer = 'Scan QR untuk Absensi Cepat & Deteksi Perolehan Santri',
+  accentColor = '#0f172a',
+}) {
+  const width = 760;
+  const height = 980;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, width, height);
+
+  // Outer card
+  ctx.fillStyle = '#ffffff';
+  drawRoundedRect(ctx, 28, 28, width - 56, height - 56, 34);
+  ctx.fill();
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Header band
+  ctx.save();
+  drawRoundedRect(ctx, 28, 28, width - 56, 140, 34);
+  ctx.fillStyle = accentColor || '#0f172a';
+  ctx.fill();
+  ctx.fillRect(28, 120, width - 56, 48);
+  ctx.restore();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 32px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText(String(title).slice(0, 32), width / 2, 88);
+
+  ctx.fillStyle = '#f1f5f9';
+  ctx.font = '700 20px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText(String(subtitle).slice(0, 44), width / 2, 130);
+
+  // Crisp QR Matrix on white pad
+  const qrBoxSize = 460;
+  const qrLeft = (width - qrBoxSize) / 2;
+  const qrTop = 212;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(qrLeft - 12, qrTop - 12, qrBoxSize + 24, qrBoxSize + 24);
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(qrLeft - 12, qrTop - 12, qrBoxSize + 24, qrBoxSize + 24);
+
+  if (typeof window.qrcode === 'function') {
+    const qr = window.qrcode(0, 'M');
+    qr.addData(String(payload || 'PUMPAKTAB'));
+    qr.make();
+    const count = qr.getModuleCount();
+    const marginModules = 2;
+    const cell = qrBoxSize / (count + marginModules * 2);
+    ctx.fillStyle = '#000000';
+    for (let r = 0; r < count; r++) {
+      for (let c = 0; c < count; c++) {
+        if (qr.isDark(r, c)) {
+          ctx.fillRect(
+            Math.floor(qrLeft + (c + marginModules) * cell),
+            Math.floor(qrTop + (r + marginModules) * cell),
+            Math.ceil(cell),
+            Math.ceil(cell)
+          );
+        }
+      }
+    }
+  } else {
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '700 20px monospace';
+    ctx.fillText(String(payload).slice(0, 36), width / 2, qrTop + qrBoxSize / 2);
+  }
+
+  let ty = qrTop + qrBoxSize + 58;
+  if (codeLabel) {
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '700 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillText(String(codeLabel).slice(0, 36), width / 2, ty);
+    ty += 46;
+  }
+
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '800 34px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText(String(name || '').slice(0, 30), width / 2, ty);
+  ty += 42;
+
+  ctx.fillStyle = '#334155';
+  ctx.font = '600 23px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText(String(meta || '').slice(0, 48), width / 2, ty);
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '500 18px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText(String(footer || '').slice(0, 62), width / 2, height - 62);
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Gagal membuat gambar QR PNG'));
+    }, 'image/png');
+  });
+}
+
+async function shareOrDownloadQrCard(opts) {
+  const blob = await generateQrCardPngBlob(opts);
+  const safeName = String(opts.filenameBase || opts.name || 'QR_PUMPAKTAB')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .slice(0, 36);
+  const fileName = `${safeName}.png`;
+  const shareText = opts.shareText || `Kartu QR PUMPAKTAB: ${opts.name || ''}`;
+
+  try {
+    if (typeof File === 'function' && navigator.share && navigator.canShare) {
+      const file = new File([blob], fileName, { type: 'image/png' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: opts.title || 'Kartu QR PUMPAKTAB',
+          text: shareText,
+          files: [file],
+        });
+        return { method: 'share', fileName };
+      }
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { method: 'cancelled', fileName };
+    }
+  }
+
+  // Fallback: direct PNG download
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return { method: 'download', fileName };
 }
 
 window.PumpaktabApi = {
@@ -1126,6 +1482,7 @@ window.PumpaktabApi = {
   computeOfficerRecaps,
   buildStudentQrPayload,
   buildOfficerQrPayload,
+  resolveStudentBarcodeResult,
   resolveStudentBarcode,
   resolveOfficerQr,
   renderQrSvg,
@@ -1143,4 +1500,11 @@ window.PumpaktabApi = {
   postAction,
   flushOfflineQueue,
   fileToBase64DataUrl,
+  isBiometricSupported,
+  getBiometricState,
+  enrollBiometric,
+  authenticateBiometric,
+  disableBiometric,
+  generateQrCardPngBlob,
+  shareOrDownloadQrCard,
 };

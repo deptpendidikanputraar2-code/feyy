@@ -953,6 +953,39 @@ window.PumpaktabModules = (function () {
         </form>
       </div>
 
+      <!-- 3b. Autentikasi Biometrik (Sidik Jari / Face ID / Windows Hello) -->
+      ${(() => {
+        const bio = Api.getBiometricState();
+        const isMine = bio && bio.accountKey === state.session?.accountKey;
+        return `
+        <div class="card card-accent col" style="gap:10px;">
+          <div>
+            <h3 class="card-title">🔐 Autentikasi Biometrik (Sidik Jari / Face ID)</h3>
+            <div class="card-sub">Masuk cepat tanpa mengetik kata sandi menggunakan sensor biometrik perangkat (WebAuthn)</div>
+          </div>
+          <div style="font-size:13px;">
+            Status Perangkat: <strong>${state.biometricSupported ? 'Didukung (Sensor Biometrik Tersedia)' : 'Tidak tersedia / butuh HTTPS'}</strong>
+          </div>
+          ${
+            bio
+              ? `<div style="font-size:12px;color:var(--success);font-weight:700;">Aktif untuk akun: ${esc(bio.displayName)} (${esc(bio.role)})</div>`
+              : `<div style="font-size:12px;color:var(--muted);">Belum diaktifkan di perangkat ini.</div>`
+          }
+          <div class="row">
+            ${
+              state.biometricSupported
+                ? `<button type="button" class="btn btn-primary" data-action="enable-biometric">${isMine ? '🔄 Daftarkan Ulang Biometrik' : '🔐 Aktifkan Login Biometrik'}</button>`
+                : ''
+            }
+            ${
+              bio
+                ? `<button type="button" class="btn btn-danger" data-action="disable-biometric">Nonaktifkan Biometrik</button>`
+                : ''
+            }
+          </div>
+        </div>`;
+      })()}
+
       <!-- 4. Teks Loading Overlay -->
       <div class="card col" style="gap:8px;">
         <h3 class="card-title">⏳ Teks Loading Overlay</h3>

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TableView
@@ -35,6 +36,7 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
@@ -62,6 +64,7 @@ import com.example.domain.ExamScoreValue
 import com.example.domain.StudentItem
 import com.example.ui.components.PumpaktabCard
 import com.example.ui.components.StudentAchievementQrDialog
+import com.example.ui.components.StudentBarcodeCardDialog
 import com.example.ui.theme.LocalPumpaktabColors
 import java.io.File
 
@@ -92,6 +95,7 @@ fun DataSantriScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showQrAchievementDialog by remember { mutableStateOf(false) }
     var selectedDetailStudent by remember { mutableStateOf<StudentItem?>(null) }
+    var selectedQrCardStudent by remember { mutableStateOf<StudentItem?>(null) }
 
     val availableClasses = remember(students, gender) {
         val gFiltered = when (gender) {
@@ -184,6 +188,13 @@ fun DataSantriScreen(
                 showQrAchievementDialog = false
                 selectedDetailStudent = null
             }
+        )
+    }
+
+    selectedQrCardStudent?.let { qrStudent ->
+        StudentBarcodeCardDialog(
+            student = qrStudent,
+            onDismiss = { selectedQrCardStudent = null }
         )
     }
 
@@ -463,6 +474,18 @@ fun DataSantriScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                            IconButton(
+                                onClick = { selectedQrCardStudent = row.student },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("data_student_qr_${row.student.id}")
+                            ) {
+                                Icon(
+                                    Icons.Default.QrCode2,
+                                    contentDescription = "QR & Bagikan ${row.student.name}",
+                                    tint = MaterialTheme.colorScheme.primary
                                 )
                             }
                         }
