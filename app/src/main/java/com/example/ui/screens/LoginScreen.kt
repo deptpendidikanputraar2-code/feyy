@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
@@ -82,12 +84,13 @@ import androidx.fragment.app.FragmentActivity
 import coil.compose.AsyncImage
 import com.example.core.BiometricAuthHelper
 import com.example.core.FeedTimeFormatter
+import com.example.data.BiometricSessionPolicy
 import com.example.data.local.FeedPostEntity
 import com.example.data.local.UserAccountEntity
 import com.example.domain.CurriculumData
+import com.example.ui.components.GlowingAnimatedLogoBadge
 import com.example.ui.components.PumpaktabAppBackground
 import com.example.ui.components.PumpaktabCard
-import com.example.ui.components.PumpaktabLogoBadge
 import com.example.ui.components.SyncStatusPill
 import com.example.ui.components.ThemePickerSheet
 import com.example.ui.components.UserAvatarBadge
@@ -108,6 +111,7 @@ fun LoginScreen(
     isSyncing: Boolean,
     pendingCount: Int,
     biometricEnrolled: Boolean,
+    lastSignedInAccountKey: String = "",
     authError: String?,
     isAuthBusy: Boolean,
     currentTheme: AppThemePreset,
@@ -116,7 +120,7 @@ fun LoginScreen(
     onSelectTheme: (AppThemePreset) -> Unit,
     onSyncClick: () -> Unit,
     onClearAuthError: () -> Unit,
-    onSignIn: (String, String) -> Unit,
+    onSignIn: (String, String, Boolean?) -> Unit,
     onRegister: (String, String, String, Boolean) -> Unit,
     onBiometricSuccess: () -> Unit
 ) {
@@ -137,23 +141,27 @@ fun LoginScreen(
     val imagePosts = remember(feedPosts) { feedPosts.filter { !it.imageUrl.isNullOrBlank() } }
 
     var showSignInDialog by remember { mutableStateOf(false) }
+    var redirectedFromBiometric by remember { mutableStateOf(false) }
     var showRegisterDialog by remember { mutableStateOf(false) }
     var showThemeSheet by remember { mutableStateOf(false) }
 
     val biometricAvailable = remember(activity) {
         activity != null && BiometricAuthHelper.isAvailable(activity)
     }
-    val hasSavedBiometricUser = remember(userAccounts, biometricEnrolled) {
-        biometricEnrolled || userAccounts.any { it.biometricEnabled || it.encryptedPassword.isNotEmpty() }
+    val enrolledBiometricUser = remember(userAccounts, biometricEnrolled, lastSignedInAccountKey) {
+        BiometricSessionPolicy.findEnrolledAccount(lastSignedInAccountKey, userAccounts)
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isCompactScreen = maxWidth < 400.dp
         PumpaktabAppBackground(
             backgroundPath = appBackgroundPath,
             isDarkTheme = currentTheme.isDark
         )
         LazyColumn(
             modifier = Modifier
+                .align(Alignment.TopCenter)
+                .widthIn(max = 700.dp)
                 .fillMaxSize()
                 .statusBarsPadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
@@ -170,7 +178,8 @@ fun LoginScreen(
                         isOnline = isOnline,
                         isSyncing = isSyncing,
                         pendingCount = pendingCount,
-                        onClick = onSyncClick
+                        onClick = onSyncClick,
+                        compact = isCompactScreen
                     )
                     Surface(
                         modifier = Modifier
@@ -195,7 +204,9 @@ fun LoginScreen(
                             Text(
                                 text = currentTheme.title,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -208,20 +219,27 @@ fun LoginScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        PumpaktabLogoBadge(size = 64.dp, customLogoPath = appLogoPath)
+                        GlowingAnimatedLogoBadge(
+                            size = if (isCompactScreen) 58.dp else 70.dp,
+                            customLogoPath = appLogoPath
+                        )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "PUMPAKTAB",
-                                style = MaterialTheme.typography.headlineMedium,
+                                style = if (isCompactScreen) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
                                 color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.ExtraBold
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "Madrasah Diniyyah Al-Rifa'ie 2",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
@@ -496,8 +514,9 @@ fun LoginScreen(
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .widthIn(max = 700.dp)
                 .fillMaxWidth(),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = if (semantic.isGlass) 0.80f else 0.95f),
             tonalElevation = 8.dp,
             shadowElevation = 12.dp,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -514,44 +533,55 @@ fun LoginScreen(
                 Button(
                     onClick = {
                         onClearAuthError()
+                        redirectedFromBiometric = false
                         showSignInDialog = true
                     },
                     modifier = Modifier
                         .weight(1.2f)
                         .height(50.dp)
                         .testTag("open_sign_in_popup"),
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Masuk", fontWeight = FontWeight.Bold)
+                    Text("Masuk", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
 
                 FilledTonalButton(
                     onClick = {
                         onClearAuthError()
+                        redirectedFromBiometric = false
                         showRegisterDialog = true
                     },
                     modifier = Modifier
                         .weight(1f)
                         .height(50.dp)
                         .testTag("open_register_popup"),
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
                 ) {
                     Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Daftar", fontWeight = FontWeight.Bold)
+                    Text("Daftar", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
 
-                if (biometricAvailable && hasSavedBiometricUser) {
+                if (biometricAvailable) {
                     OutlinedButton(
                         onClick = {
-                            if (activity != null) {
+                            onClearAuthError()
+                            val targetUser = enrolledBiometricUser
+                            if (targetUser != null && activity != null) {
                                 BiometricAuthHelper.authenticate(
                                     activity = activity,
+                                    title = "Login Cepat Biometrik",
+                                    subtitle = "Masuk ke akun ${targetUser.displayName} (${targetUser.role})",
                                     onSuccess = onBiometricSuccess,
                                     onError = { /* handled gracefully */ }
                                 )
+                            } else {
+                                redirectedFromBiometric = true
+                                showSignInDialog = true
                             }
                         },
                         modifier = Modifier
@@ -562,8 +592,16 @@ fun LoginScreen(
                     ) {
                         Icon(
                             Icons.Default.Fingerprint,
-                            contentDescription = "Masuk dengan Biometrik",
-                            tint = MaterialTheme.colorScheme.primary,
+                            contentDescription = if (enrolledBiometricUser != null) {
+                                "Masuk cepat sebagai ${enrolledBiometricUser.displayName}"
+                            } else {
+                                "Masuk atau Daftar untuk Biometrik"
+                            },
+                            tint = if (enrolledBiometricUser != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             modifier = Modifier.size(24.dp)
                         )
                     }
@@ -575,18 +613,34 @@ fun LoginScreen(
     if (showSignInDialog) {
         SignInPopupDialog(
             userAccounts = userAccounts,
+            lastSignedInAccountKey = lastSignedInAccountKey,
+            enrolledBiometricUser = enrolledBiometricUser,
+            redirectedFromBiometric = redirectedFromBiometric,
             authError = authError,
             isAuthBusy = isAuthBusy,
-            biometricAvailable = biometricAvailable && hasSavedBiometricUser,
+            biometricAvailable = biometricAvailable,
             appLogoPath = appLogoPath,
-            onDismiss = { showSignInDialog = false },
+            onDismiss = {
+                showSignInDialog = false
+                redirectedFromBiometric = false
+            },
+            onOpenRegister = {
+                showSignInDialog = false
+                redirectedFromBiometric = false
+                onClearAuthError()
+                showRegisterDialog = true
+            },
             onSubmit = onSignIn,
             onBiometricClick = {
-                if (activity != null) {
+                val targetUser = enrolledBiometricUser
+                if (activity != null && targetUser != null) {
                     BiometricAuthHelper.authenticate(
                         activity = activity,
+                        title = "Login Cepat Biometrik",
+                        subtitle = "Masuk ke akun ${targetUser.displayName} (${targetUser.role})",
                         onSuccess = {
                             showSignInDialog = false
+                            redirectedFromBiometric = false
                             onBiometricSuccess()
                         },
                         onError = {}
@@ -619,22 +673,43 @@ fun LoginScreen(
 @Composable
 private fun SignInPopupDialog(
     userAccounts: List<UserAccountEntity>,
+    lastSignedInAccountKey: String,
+    enrolledBiometricUser: UserAccountEntity?,
+    redirectedFromBiometric: Boolean,
     authError: String?,
     isAuthBusy: Boolean,
     biometricAvailable: Boolean,
     appLogoPath: String,
     onDismiss: () -> Unit,
-    onSubmit: (String, String) -> Unit,
+    onOpenRegister: () -> Unit,
+    onSubmit: (String, String, Boolean?) -> Unit,
     onBiometricClick: () -> Unit
 ) {
     val accountOptions = remember(userAccounts) {
         val registered = userAccounts.filter { it.isRegisteredLocally }.map { it.displayName }
         (CurriculumData.ROLES + registered).distinct()
     }
-    var selectedAccount by remember { mutableStateOf(accountOptions.firstOrNull() ?: CurriculumData.ROLES.first()) }
+    val initialAccount = remember(lastSignedInAccountKey, userAccounts, accountOptions) {
+        val lastMatch = userAccounts.firstOrNull {
+            it.accountKey.equals(lastSignedInAccountKey, ignoreCase = true)
+        }?.displayName
+        when {
+            !lastMatch.isNullOrBlank() && accountOptions.contains(lastMatch) -> lastMatch
+            accountOptions.contains("Penyimak") -> "Penyimak"
+            else -> accountOptions.firstOrNull() ?: CurriculumData.ROLES.first()
+        }
+    }
+    var selectedAccount by remember { mutableStateOf(initialAccount) }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var dropdownExpanded by remember { mutableStateOf(false) }
+    var enableBiometricAfterLogin by remember(selectedAccount, userAccounts) {
+        val matched = userAccounts.firstOrNull {
+            it.accountKey.equals(selectedAccount, ignoreCase = true) ||
+                it.displayName.equals(selectedAccount, ignoreCase = true)
+        }
+        mutableStateOf(matched?.biometricEnabled ?: false)
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -664,8 +739,40 @@ private fun SignInPopupDialog(
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
-                PumpaktabLogoBadge(size = 58.dp, customLogoPath = appLogoPath)
+                GlowingAnimatedLogoBadge(size = 64.dp, customLogoPath = appLogoPath)
                 Spacer(modifier = Modifier.height(14.dp))
+
+                if (redirectedFromBiometric && enrolledBiometricUser == null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Biometrik Belum Terhubung ke Akun",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Silakan Masuk dengan password akun Anda atau Daftar akun baru terlebih dahulu. Setelah masuk, biometrik akan aktif sebagai login cepat khusus akun Anda.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            OutlinedButton(
+                                onClick = onOpenRegister,
+                                modifier = Modifier.fillMaxWidth().height(40.dp).testTag("signin_redirect_to_register"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Daftar Akun Baru", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
 
                 ExposedDropdownMenuBox(
                     expanded = dropdownExpanded,
@@ -721,6 +828,26 @@ private fun SignInPopupDialog(
                     shape = RoundedCornerShape(14.dp)
                 )
 
+                if (biometricAvailable) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Aktifkan Biometrik untuk akun ini",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Switch(
+                            checked = enableBiometricAfterLogin,
+                            onCheckedChange = { enableBiometricAfterLogin = it },
+                            modifier = Modifier.testTag("signin_enable_biometric_switch")
+                        )
+                    }
+                }
+
                 if (!authError.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
@@ -731,10 +858,10 @@ private fun SignInPopupDialog(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 Button(
-                    onClick = { onSubmit(selectedAccount, password) },
+                    onClick = { onSubmit(selectedAccount, password, enableBiometricAfterLogin) },
                     enabled = !isAuthBusy && password.isNotBlank(),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -749,7 +876,7 @@ private fun SignInPopupDialog(
                     }
                 }
 
-                if (biometricAvailable) {
+                if (biometricAvailable && enrolledBiometricUser != null) {
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedButton(
                         onClick = onBiometricClick,
@@ -761,7 +888,11 @@ private fun SignInPopupDialog(
                     ) {
                         Icon(Icons.Default.Fingerprint, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Masuk dengan Sidik Jari / Wajah")
+                        Text(
+                            "Login Cepat: ${enrolledBiometricUser.displayName} (${enrolledBiometricUser.role})",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

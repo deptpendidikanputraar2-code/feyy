@@ -66,6 +66,34 @@ data class OfficerAttendanceRecap(
     val attendanceRatePercent: Int
 )
 
+data class StudentAttendanceRecord(
+    val id: String,
+    val studentId: String,
+    val studentName: String,
+    val classId: String,
+    val gender: String,
+    val sessionDate: String,
+    val phase: String, // "harian", "pra", "utama", "remidi"
+    val status: String, // "Hadir", "Telat", "Izin", "Sakit", "Alpha"
+    val notes: String = "",
+    val recordedBy: String = "",
+    val recordedAt: Long = System.currentTimeMillis()
+)
+
+data class StudentAttendanceRecap(
+    val studentId: String,
+    val studentName: String,
+    val classId: String,
+    val gender: String,
+    val hadirCount: Int,
+    val telatCount: Int,
+    val izinCount: Int,
+    val sakitCount: Int,
+    val alphaCount: Int,
+    val totalSessions: Int,
+    val attendanceRatePercent: Int
+)
+
 data class JuknisDocument(
     val id: String,
     val title: String,
@@ -159,6 +187,61 @@ object OperationalAnalyticsEngine {
             compareByDescending<OfficerAttendanceRecap> { it.hadirCount }
                 .thenByDescending { it.servedAsBadalCount }
                 .thenBy { it.officerName }
+        )
+    }
+
+    fun computeStudentAttendanceRecaps(
+        students: List<StudentItem>,
+        records: List<StudentAttendanceRecord>,
+        phaseFilter: String = "Semua",
+        classFilter: String = "Semua Kelas",
+        genderFilter: String = "Semua"
+    ): List<StudentAttendanceRecap> {
+        val filteredRecords = records.filter { rec ->
+            val pOk = phaseFilter == "Semua" || rec.phase.equals(phaseFilter, ignoreCase = true)
+            val cOk = classFilter == "Semua Kelas" || rec.classId.equals(classFilter, ignoreCase = true)
+            val gOk = genderFilter == "Semua" || rec.gender.equals(genderFilter, ignoreCase = true)
+            pOk && cOk && gOk
+        }
+
+        val filteredStudents = students.filter { st ->
+            val cOk = classFilter == "Semua Kelas" || st.classId.equals(classFilter, ignoreCase = true)
+            val gOk = genderFilter == "Semua" || st.gender.equals(genderFilter, ignoreCase = true)
+            cOk && gOk
+        }
+
+        val knownIds = (filteredStudents.map { it.id } + filteredRecords.map { it.studentId })
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        return knownIds.map { sid ->
+            val st = filteredStudents.firstOrNull { it.id == sid }
+            val myRecords = filteredRecords.filter { it.studentId == sid }
+            val hadir = myRecords.count { it.status.equals("Hadir", ignoreCase = true) }
+            val telat = myRecords.count { it.status.equals("Telat", ignoreCase = true) }
+            val izin = myRecords.count { it.status.equals("Izin", ignoreCase = true) }
+            val sakit = myRecords.count { it.status.equals("Sakit", ignoreCase = true) }
+            val alpha = myRecords.count { it.status.equals("Alpha", ignoreCase = true) }
+            val total = myRecords.size
+            val rate = if (total > 0) (((hadir + telat) * 100.0) / total).toInt() else 0
+
+            StudentAttendanceRecap(
+                studentId = sid,
+                studentName = st?.name ?: myRecords.firstOrNull()?.studentName ?: sid,
+                classId = st?.classId ?: myRecords.firstOrNull()?.classId ?: "-",
+                gender = st?.gender ?: myRecords.firstOrNull()?.gender ?: "-",
+                hadirCount = hadir,
+                telatCount = telat,
+                izinCount = izin,
+                sakitCount = sakit,
+                alphaCount = alpha,
+                totalSessions = total,
+                attendanceRatePercent = rate
+            )
+        }.sortedWith(
+            compareByDescending<StudentAttendanceRecap> { it.hadirCount + it.telatCount }
+                .thenBy { it.classId }
+                .thenBy { it.studentName }
         )
     }
 
@@ -349,6 +432,50 @@ object OperationalAnalyticsEngine {
                 put("driveUrl", d.driveUrl)
                 put("uploadedBy", d.uploadedBy)
                 put("uploadedAt", d.uploadedAt)
+            })
+        }
+        return arr.toString()
+    }
+
+    fun parseStudentAttendanceRecords(json: String): List<StudentAttendanceRecord> {
+        if (json.isBlank() || json == "[]") return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val id = obj.optString("id").ifBlank { return@mapNotNull null }
+                StudentAttendanceRecord(
+                    id = id,
+                    studentId = obj.optString("studentId", ""),
+                    studentName = obj.optString("studentName", ""),
+                    classId = obj.optString("classId", ""),
+                    gender = obj.optString("gender", ""),
+                    sessionDate = obj.optString("sessionDate", ""),
+                    phase = obj.optString("phase", "utama"),
+                    status = obj.optString("status", "Hadir"),
+                    notes = obj.optString("notes", ""),
+                    recordedBy = obj.optString("recordedBy", ""),
+                    recordedAt = obj.optLong("recordedAt", 0L)
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun encodeStudentAttendanceRecords(list: List<StudentAttendanceRecord>): String {
+        val arr = JSONArray()
+        list.forEach { r ->
+            arr.put(JSONObject().apply {
+                put("id", r.id)
+                put("studentId", r.studentId)
+                put("studentName", r.studentName)
+                put("classId", r.classId)
+                put("gender", r.gender)
+                put("sessionDate", r.sessionDate)
+                put("phase", r.phase)
+                put("status", r.status)
+                put("notes", r.notes)
+                put("recordedBy", r.recordedBy)
+                put("recordedAt", r.recordedAt)
             })
         }
         return arr.toString()

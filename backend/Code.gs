@@ -79,6 +79,12 @@ function setupDatabase() {
       'UkuranByte', 'JumlahHalaman', 'DriveURL', 'DiunggahOleh', 'UploadedAt'
     ]);
   }
+  if (!ss.getSheetByName('Keuangan')) {
+    ss.insertSheet('Keuangan').appendRow([
+      'ID', 'Judul', 'Jenis', 'Kategori', 'Nominal', 'Tanggal',
+      'PenanggungJawab', 'Catatan', 'Status', 'NoBukti', 'DicatatOleh', 'UpdatedAt'
+    ]);
+  }
 }
 
 function doGet(e) {
@@ -109,7 +115,8 @@ function doGet(e) {
       jadwalUjianData: [],
       petugasUjianData: [],
       absensiPetugasData: [],
-      juknisData: []
+      juknisData: [],
+      keuanganData: []
     };
     return ContentService.createTextOutput(JSON.stringify(fallbackData)).setMimeType(ContentService.MimeType.JSON);
   }
@@ -144,6 +151,8 @@ function doPost(e) {
     else if (action === 'saveAbsensiPetugas') result = saveAbsensiPetugas(payload);
     else if (action === 'saveJuknisDokumen') result = saveJuknisDokumen(payload);
     else if (action === 'deleteJuknisDokumen') result = deleteRowById('Juknis_Dokumen', payload.id);
+    else if (action === 'saveKeuangan') result = saveKeuangan(payload);
+    else if (action === 'deleteKeuangan') result = deleteRowById('Keuangan', payload.id);
     else throw new Error("Aksi '" + action + "' tidak ditemukan!");
 
     return ContentService.createTextOutput(JSON.stringify({ success: true, data: result })).setMimeType(ContentService.MimeType.JSON);
@@ -170,7 +179,8 @@ function getDatabaseJSON() {
     jadwalUjianData: [],
     petugasUjianData: [],
     absensiPetugasData: [],
-    juknisData: []
+    juknisData: [],
+    keuanganData: []
   };
 
   var sheetSantri = ss.getSheetByName('Santri');
@@ -409,6 +419,28 @@ function getDatabaseJSON() {
         driveUrl: String(jkValues[i][8] || ""),
         uploadedBy: String(jkValues[i][9] || ""),
         uploadedAt: Number(jkValues[i][10] || 0)
+      });
+    }
+  }
+
+  var sheetKeuangan = ss.getSheetByName('Keuangan');
+  if (sheetKeuangan) {
+    var kValues = sheetKeuangan.getDataRange().getValues();
+    for (var i = kValues.length - 1; i > 0; i--) {
+      if (!kValues[i][0]) continue;
+      data.keuanganData.push({
+        id: String(kValues[i][0] || ""),
+        title: String(kValues[i][1] || ""),
+        type: String(kValues[i][2] || "PENGELUARAN"),
+        category: String(kValues[i][3] || "Operasional"),
+        amount: Number(kValues[i][4] || 0),
+        dateText: String(kValues[i][5] || ""),
+        personInCharge: String(kValues[i][6] || ""),
+        notes: String(kValues[i][7] || ""),
+        status: String(kValues[i][8] || "Lunas"),
+        receiptRef: String(kValues[i][9] || ""),
+        recordedBy: String(kValues[i][10] || ""),
+        updatedAt: Number(kValues[i][11] || 0)
       });
     }
   }
@@ -843,4 +875,22 @@ function saveJuknisDokumen(p) {
     Number(p.uploadedAt || Date.now())
   ];
   return upsertSheetRowById('Juknis_Dokumen', p.id, rowValues);
+}
+
+function saveKeuangan(p) {
+  var rowValues = [
+    String(p.id || ""),
+    String(p.title || ""),
+    String(p.type || "PENGELUARAN"),
+    String(p.category || "Operasional"),
+    Number(p.amount || 0),
+    String(p.dateText || ""),
+    String(p.personInCharge || ""),
+    String(p.notes || ""),
+    String(p.status || "Lunas"),
+    String(p.receiptRef || ""),
+    String(p.recordedBy || ""),
+    Number(p.updatedAt || Date.now())
+  ];
+  return upsertSheetRowById('Keuangan', p.id, rowValues);
 }

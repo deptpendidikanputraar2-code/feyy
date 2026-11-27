@@ -10,8 +10,10 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.core.content.FileProvider
 import com.example.domain.ExaminerAssignment
+import com.example.domain.StudentItem
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
+import com.google.zxing.oned.Code128Writer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.io.File
@@ -25,6 +27,16 @@ sealed class QrResolveResult {
     ) : QrResolveResult()
 
     data class NotFound(val rawText: String, val reason: String) : QrResolveResult()
+}
+
+sealed class StudentBarcodeResolveResult {
+    data class Matched(val student: StudentItem) : StudentBarcodeResolveResult()
+    data class MultipleMatches(
+        val studentName: String,
+        val candidates: List<StudentItem>
+    ) : StudentBarcodeResolveResult()
+
+    data class NotFound(val rawText: String, val reason: String) : StudentBarcodeResolveResult()
 }
 
 object QrAttendanceManager {
@@ -128,6 +140,120 @@ object QrAttendanceManager {
         )
     }
 
+    fun encodeStudentQr(student: StudentItem): String {
+        return listOf(
+            "PUMPAKTAB",
+            "SANTRI",
+            sanitizeField(student.id),
+            sanitizeField(student.name),
+            sanitizeField(student.classId),
+            sanitizeField(student.gender)
+        ).joinToString("|")
+    }
+
+    fun encodeStudentCompactCode(student: StudentItem): String {
+        return "SNT-${sanitizeField(student.id)}"
+    }
+
+    fun resolveScannedStudentBarcode(
+        rawText: String,
+        students: List<StudentItem>,
+        activeClassFilter: String = "Semua Kelas"
+    ): StudentBarcodeResolveResult {
+        val trimmed = rawText.trim()
+        if (trimmed.isBlank()) {
+            return StudentBarcodeResolveResult.NotFound(rawText, "Barcode kosong.")
+        }
+
+        // 1. Format QR PUMPAKTAB|SANTRI|<id>|<name>|<class>|<gender>
+        if (trimmed.startsWith("PUMPAKTAB|SANTRI|", ignoreCase = true)) {
+            val parts = trimmed.split("|")
+            val id = parts.getOrNull(2)?.trim().orEmpty()
+            val name = parts.getOrNull(3)?.trim().orEmpty()
+            val cls = parts.getOrNull(4)?.trim().orEmpty()
+
+            if (id.isNotBlank()) {
+                students.firstOrNull { it.id.equals(id, ignoreCase = true) }?.let {
+                    return StudentBarcodeResolveResult.Matched(it)
+                }
+            }
+            if (name.isNotBlank()) {
+                val matches = students.filter {
+                    it.name.trim().equals(name, ignoreCase = true) &&
+                        (cls.isBlank() || it.classId.equals(cls, ignoreCase = true))
+                }
+                if (matches.size == 1) return StudentBarcodeResolveResult.Matched(matches.first())
+                if (matches.size > 1) return StudentBarcodeResolveResult.MultipleMatches(name, matches)
+            }
+            return StudentBarcodeResolveResult.NotFound(
+                trimmed,
+                "Santri '${name.ifBlank { id }}' tidak ditemukan."
+            )
+        }
+
+        // 2. Format ringkas SNT-<id> atau PUMPAKTAB:SANTRI:<id> (untuk Barcode 1D Code128)
+        val compactId = when {
+            trimmed.startsWith("SNT-", ignoreCase = true) -> trimmed.substringAfter("SNT-", "").trim()
+            trimmed.startsWith("PUMPAKTAB:SANTRI:", ignoreCase = true) -> trimmed.substringAfter("PUMPAKTAB:SANTRI:", "").trim()
+            else -> ""
+        }
+        if (compactId.isNotBlank()) {
+            students.firstOrNull { it.id.equals(compactId, ignoreCase = true) }?.let {
+                return StudentBarcodeResolveResult.Matched(it)
+            }
+        }
+
+        // 3. Kecocokan langsung ID santri (misal NIS / ID di barcode kartu pondok)
+        students.firstOrNull { it.id.equals(trimmed, ignoreCase = true) }?.let {
+            return StudentBarcodeResolveResult.Matched(it)
+        }
+
+        // 4. Kecocokan nama santri
+        val byName = students.filter { it.name.trim().equals(trimmed, ignoreCase = true) }
+        if (byName.isNotEmpty()) {
+            val scoped = if (activeClassFilter == "Semua Kelas") {
+                byName
+            } else {
+                byName.filter { it.classId.equals(activeClassFilter, ignoreCase = true) }.ifEmpty { byName }
+            }
+            return if (scoped.size == 1) {
+                StudentBarcodeResolveResult.Matched(scoped.first())
+            } else {
+                StudentBarcodeResolveResult.MultipleMatches(trimmed, scoped)
+            }
+        }
+
+        return StudentBarcodeResolveResult.NotFound(
+            trimmed,
+            "Barcode '$trimmed' tidak terdaftar di data santri."
+        )
+    }
+
+    private val distinctPalette = intArrayOf(
+        Color.parseColor("#059669"), // Emerald
+        Color.parseColor("#0284C7"), // Sky Blue
+        Color.parseColor("#7C3AED"), // Violet
+        Color.parseColor("#D97706"), // Amber
+        Color.parseColor("#DB2777"), // Rose Pink
+        Color.parseColor("#0D9488"), // Teal
+        Color.parseColor("#4F46E5"), // Indigo
+        Color.parseColor("#EA580C")  // Deep Orange
+    )
+
+    fun distinctAccentColorInt(key: String): Int {
+        val hash = kotlin.math.abs(key.lowercase().hashCode())
+        return distinctPalette[hash % distinctPalette.size]
+    }
+
+    fun personInitials(name: String): String {
+        val parts = name.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        return when {
+            parts.isEmpty() -> "ST"
+            parts.size == 1 -> parts.first().take(2).uppercase()
+            else -> "${parts.first().first()}${parts[1].first()}".uppercase()
+        }
+    }
+
     fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap {
         val hints = mapOf(
             EncodeHintType.CHARACTER_SET to "UTF-8",
@@ -135,6 +261,27 @@ object QrAttendanceManager {
             EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M
         )
         val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        val w = matrix.width
+        val h = matrix.height
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val offset = y * w
+            for (x in 0 until w) {
+                pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    fun generateCode128Bitmap(content: String, widthPx: Int = 460, heightPx: Int = 110): Bitmap {
+        val safeText = content.trim().ifBlank { "PUMPAKTAB" }
+        val hints = mapOf(
+            EncodeHintType.CHARACTER_SET to "UTF-8",
+            EncodeHintType.MARGIN to 2
+        )
+        val matrix = Code128Writer().encode(safeText, BarcodeFormat.CODE_128, widthPx, heightPx, hints)
         val w = matrix.width
         val h = matrix.height
         val pixels = IntArray(w * h)

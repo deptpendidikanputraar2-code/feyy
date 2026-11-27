@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -135,11 +136,12 @@ fun SettingsScreen(
     }
     val syncDateFmt = remember { SimpleDateFormat("dd MMM yyyy, HH:mm:ss", Locale("id", "ID")) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 110.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 760.dp).fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 110.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
         // 1. Pengaturan Visual (Logo Aplikasi, Logo Blangko, Foto Profil, Background Aplikasi)
         item {
             PumpaktabCard(accentBorderColor = semantic.gold.copy(alpha = 0.45f)) {
@@ -330,8 +332,11 @@ fun SettingsScreen(
                         Column {
                             Text("Autentikasi Biometrik", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (biometricAvailable) "Sidik jari / wajah untuk masuk instan"
-                                else "Perangkat belum mengaktifkan biometrik",
+                                if (biometricAvailable) {
+                                    "Login cepat untuk akun ${session.displayName} (${session.role})"
+                                } else {
+                                    "Perangkat belum mengaktifkan biometrik"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -441,6 +446,7 @@ fun SettingsScreen(
                                         "nilai" -> "Penilaian"
                                         "data" -> "Data"
                                         "agenda" -> "Agenda & Juknis"
+                                        "keuangan" -> "Keuangan"
                                         "surat" -> "Surat"
                                         "feed" -> "Berita"
                                         else -> "Pengaturan"
@@ -506,6 +512,7 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
         }
     }
 }

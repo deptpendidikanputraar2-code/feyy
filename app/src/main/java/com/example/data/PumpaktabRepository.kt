@@ -24,10 +24,15 @@ import com.example.domain.CurriculumData
 import com.example.domain.ExamScheduleItem
 import com.example.domain.ExamScoreValue
 import com.example.domain.ExaminerAssignment
+import com.example.domain.FinanceAnalyticsEngine
+import com.example.domain.FinanceTransaction
 import com.example.domain.JuknisDocument
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
+import com.example.domain.StudentAttendanceRecord
 import com.example.domain.StudentItem
+import com.example.domain.TemplateConfigCodec
+import com.example.domain.TemplateLayoutConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,6 +61,19 @@ data class SyncReport(
     val flushedCount: Int = 0,
     val hasRemoteChanges: Boolean = false
 )
+
+object BiometricSessionPolicy {
+    fun findEnrolledAccount(
+        lastSignedInAccountKey: String,
+        accounts: List<UserAccountEntity>
+    ): UserAccountEntity? {
+        if (lastSignedInAccountKey.isBlank()) return null
+        val matched = accounts.firstOrNull {
+            it.accountKey.equals(lastSignedInAccountKey, ignoreCase = true)
+        } ?: return null
+        return if (matched.biometricEnabled) matched else null
+    }
+}
 
 class PumpaktabRepository(private val context: Context) {
     private val appContext = context.applicationContext
@@ -115,8 +133,17 @@ class PumpaktabRepository(private val context: Context) {
     val officerAttendanceFlow: Flow<List<OfficerAttendanceRecord>> =
         prefs.prefsFlow.map { OperationalAnalyticsEngine.parseAttendanceRecords(it.officerAttendanceJson) }
 
+    val studentAttendanceFlow: Flow<List<StudentAttendanceRecord>> =
+        prefs.prefsFlow.map { OperationalAnalyticsEngine.parseStudentAttendanceRecords(it.studentAttendanceJson) }
+
     val juknisDocumentsFlow: Flow<List<JuknisDocument>> =
         prefs.prefsFlow.map { OperationalAnalyticsEngine.parseJuknisDocuments(it.juknisDocumentsJson) }
+
+    val templateConfigsFlow: Flow<Map<String, TemplateLayoutConfig>> =
+        prefs.prefsFlow.map { TemplateConfigCodec.parseMap(it.templateConfigsJson) }
+
+    val financeTransactionsFlow: Flow<List<FinanceTransaction>> =
+        prefs.prefsFlow.map { FinanceAnalyticsEngine.parseTransactions(it.financeTransactionsJson) }
 
     suspend fun ensureDefaultSeedIfEmpty() {
         // Seed default role placeholders only if completely empty offline so first-time offline boot works gracefully
@@ -420,6 +447,19 @@ class PumpaktabRepository(private val context: Context) {
                 }
                 prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(mergedJuknis))
             }
+            if (remote.keuanganList.isNotEmpty() || !pendingActions.any { it.contains("Keuangan") }) {
+                if (remote.keuanganList.isNotEmpty()) {
+                    prefs.setFinanceTransactionsJson(FinanceAnalyticsEngine.encodeTransactions(remote.keuanganList))
+                }
+            }
+            remote.settings["templateConfigs"]?.let { remoteTplJson ->
+                if (remoteTplJson.isNotBlank() && remoteTplJson != "{}") {
+                    val localMap = TemplateConfigCodec.parseMap(currentPrefs.templateConfigsJson).toMutableMap()
+                    val remoteMap = TemplateConfigCodec.parseMap(remoteTplJson)
+                    remoteMap.forEach { (k, v) -> if (!localMap.containsKey(k)) localMap[k] = v }
+                    prefs.setTemplateConfigsJson(TemplateConfigCodec.encodeMap(localMap))
+                }
+            }
 
             prefs.setLastSyncMillis(System.currentTimeMillis())
 
@@ -454,7 +494,11 @@ class PumpaktabRepository(private val context: Context) {
         }
     }
 
-    suspend fun authenticateUser(accountOrRole: String, passwordInput: String): Result<ActiveUserSession> {
+    suspend fun authenticateUser(
+        accountOrRole: String,
+        passwordInput: String,
+        enableBiometric: Boolean? = null
+    ): Result<ActiveUserSession> {
         val accounts = dao.getAllUserAccountsOnce()
         val matched = accounts.firstOrNull {
             it.accountKey.equals(accountOrRole.trim(), ignoreCase = true) ||
@@ -470,11 +514,17 @@ class PumpaktabRepository(private val context: Context) {
             return Result.failure(IllegalArgumentException("Password yang dimasukkan salah!"))
         }
 
+        val effectiveBiometric = enableBiometric ?: matched.biometricEnabled
+        if (effectiveBiometric != matched.biometricEnabled) {
+            dao.upsertUserAccount(matched.copy(biometricEnabled = effectiveBiometric))
+        }
+        prefs.setBiometricEnabled(effectiveBiometric)
+
         val session = ActiveUserSession(
             accountKey = matched.accountKey,
             displayName = matched.displayName,
             role = matched.role,
-            biometricEnabled = matched.biometricEnabled
+            biometricEnabled = effectiveBiometric
         )
         persistActiveSession(session)
         return Result.success(session)
@@ -531,11 +581,14 @@ class PumpaktabRepository(private val context: Context) {
 
     suspend fun unlockWithBiometric(lastAccountKey: String): Result<ActiveUserSession> {
         val accounts = dao.getAllUserAccountsOnce()
-        val matched = accounts.firstOrNull { it.accountKey == lastAccountKey }
-            ?: accounts.firstOrNull { it.biometricEnabled }
-            ?: accounts.firstOrNull { it.encryptedPassword.isNotEmpty() }
-            ?: return Result.failure(IllegalStateException("Belum ada sesi akun tersimpan untuk login biometrik."))
+        val matched = BiometricSessionPolicy.findEnrolledAccount(lastAccountKey, accounts)
+            ?: return Result.failure(
+                IllegalStateException(
+                    "Biometrik belum terhubung ke akun Anda. Silakan Daftar atau Masuk dengan password terlebih dahulu."
+                )
+            )
 
+        prefs.setBiometricEnabled(true)
         val session = ActiveUserSession(
             accountKey = matched.accountKey,
             displayName = matched.displayName,
@@ -557,6 +610,7 @@ class PumpaktabRepository(private val context: Context) {
     }
 
     suspend fun setBiometricForUser(accountKey: String, enabled: Boolean) {
+        if (accountKey.isBlank()) return
         prefs.setBiometricEnabled(enabled)
         dao.getUserAccount(accountKey)?.let { acc ->
             dao.upsertUserAccount(acc.copy(biometricEnabled = enabled))
@@ -803,8 +857,11 @@ class PumpaktabRepository(private val context: Context) {
         enqueueOrSend("addCommentPost", payload, "Komentar pada ${post.id}")
     }
 
-    suspend fun saveLetterTemplate(template: LetterTemplateEntity) {
+    suspend fun saveLetterTemplate(template: LetterTemplateEntity, layoutConfig: TemplateLayoutConfig? = null) {
         dao.upsertLetterTemplate(template)
+        if (layoutConfig != null) {
+            saveTemplateLayoutConfig(layoutConfig)
+        }
         notifyEvent(
             title = "Template Surat PDF Disimpan",
             body = "Template '${template.name}' (${template.pageCount} hal) siap dijadikan patokan otomatis.",
@@ -812,8 +869,24 @@ class PumpaktabRepository(private val context: Context) {
         )
     }
 
+    suspend fun saveTemplateLayoutConfig(config: TemplateLayoutConfig) {
+        val current = TemplateConfigCodec.parseMap(prefs.prefsFlow.first().templateConfigsJson).toMutableMap()
+        current[config.templateId] = config
+        val encoded = TemplateConfigCodec.encodeMap(current)
+        prefs.setTemplateConfigsJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "templateConfigs")
+            put("value", encoded)
+        }.toString()
+        enqueueOrSend("saveSetting", payload, "Patokan Tata Letak Surat ${config.templateId}")
+    }
+
     suspend fun deleteLetterTemplate(id: String) {
         dao.deleteLetterTemplate(id)
+        val current = TemplateConfigCodec.parseMap(prefs.prefsFlow.first().templateConfigsJson).toMutableMap()
+        if (current.remove(id) != null) {
+            prefs.setTemplateConfigsJson(TemplateConfigCodec.encodeMap(current))
+        }
     }
 
     suspend fun saveLetterWithReminders(
@@ -1213,6 +1286,50 @@ class PumpaktabRepository(private val context: Context) {
         return enqueueOrSend("saveAbsensiPetugas", payloadArr.toString(), "Absensi massal ${newRecords.size} petugas")
     }
 
+    // --- Absensi Kehadiran Santri (Barcode Cepat) ---
+
+    suspend fun saveStudentAttendance(record: StudentAttendanceRecord) {
+        saveStudentAttendanceBatch(listOf(record))
+    }
+
+    suspend fun saveStudentAttendanceBatch(records: List<StudentAttendanceRecord>) {
+        if (records.isEmpty()) return
+        val replacedKeys = records.map { "${it.studentId}::${it.sessionDate}::${it.phase}" }.toSet()
+        val existing = OperationalAnalyticsEngine.parseStudentAttendanceRecords(prefs.prefsFlow.first().studentAttendanceJson)
+            .filterNot { "${it.studentId}::${it.sessionDate}::${it.phase}" in replacedKeys }
+        val merged = (records + existing).sortedByDescending { it.recordedAt }
+        prefs.setStudentAttendanceJson(OperationalAnalyticsEngine.encodeStudentAttendanceRecords(merged))
+    }
+
+    suspend fun markAllStudentsPresent(
+        students: List<StudentItem>,
+        sessionDate: String,
+        phase: String,
+        recordedBy: String
+    ) {
+        if (students.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val cleanDate = sessionDate.trim()
+        val cleanPhase = phase.trim()
+        val dateSlug = cleanDate.replace(Regex("[^A-Za-z0-9]"), "_")
+        val newRecords = students.map { st ->
+            StudentAttendanceRecord(
+                id = "abs_s_${st.id}_${cleanPhase}_$dateSlug",
+                studentId = st.id,
+                studentName = st.name,
+                classId = st.classId,
+                gender = st.gender,
+                sessionDate = cleanDate,
+                phase = cleanPhase,
+                status = "Hadir",
+                notes = "Absen massal",
+                recordedBy = recordedBy,
+                recordedAt = now
+            )
+        }
+        saveStudentAttendanceBatch(newRecords)
+    }
+
     // --- Juknis / Teknis PDF ---
 
     suspend fun saveJuknisDocument(doc: JuknisDocument): Boolean {
@@ -1274,6 +1391,38 @@ class PumpaktabRepository(private val context: Context) {
             prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(list))
         }
         return downloadRes
+    }
+
+    // --- Keuangan PUMPAKTAB ---
+
+    suspend fun saveFinanceTransaction(item: FinanceTransaction): Boolean {
+        val current = FinanceAnalyticsEngine.parseTransactions(prefs.prefsFlow.first().financeTransactionsJson)
+            .filterNot { it.id == item.id } + item
+        val sorted = current.sortedByDescending { it.updatedAt }
+        prefs.setFinanceTransactionsJson(FinanceAnalyticsEngine.encodeTransactions(sorted))
+        val payload = JSONObject().apply {
+            put("id", item.id)
+            put("title", item.title)
+            put("type", item.type)
+            put("category", item.category)
+            put("amount", item.amount)
+            put("dateText", item.dateText)
+            put("personInCharge", item.personInCharge)
+            put("notes", item.notes)
+            put("status", item.status)
+            put("receiptRef", item.receiptRef)
+            put("recordedBy", item.recordedBy)
+            put("updatedAt", item.updatedAt)
+        }.toString()
+        return enqueueOrSend("saveKeuangan", payload, "${item.type}: ${item.title}")
+    }
+
+    suspend fun deleteFinanceTransaction(id: String): Boolean {
+        val current = FinanceAnalyticsEngine.parseTransactions(prefs.prefsFlow.first().financeTransactionsJson)
+            .filterNot { it.id == id }
+        prefs.setFinanceTransactionsJson(FinanceAnalyticsEngine.encodeTransactions(current))
+        val payload = JSONObject().apply { put("id", id) }.toString()
+        return enqueueOrSend("deleteKeuangan", payload, "Hapus transaksi $id")
     }
 
     private suspend fun sendActionWithMedia(action: String, payloadJson: String): Result<String> {

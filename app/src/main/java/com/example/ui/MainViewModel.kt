@@ -22,11 +22,16 @@ import com.example.domain.CurriculumData
 import com.example.domain.ExamScheduleItem
 import com.example.domain.ExamScoreValue
 import com.example.domain.ExaminerAssignment
+import com.example.domain.FinanceAnalyticsEngine
+import com.example.domain.FinanceSummary
+import com.example.domain.FinanceTransaction
 import com.example.domain.JuknisDocument
+import com.example.domain.LetterFormatConfig
 import com.example.domain.OfficerAttendanceRecap
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
 import com.example.domain.StudentItem
+import com.example.domain.TemplateLayoutConfig
 import com.example.ui.theme.AppThemePreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -170,6 +175,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val juknisDocuments: StateFlow<List<JuknisDocument>> =
         repo.juknisDocumentsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val templateConfigs: StateFlow<Map<String, TemplateLayoutConfig>> =
+        repo.templateConfigsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    val financeTransactions: StateFlow<List<FinanceTransaction>> =
+        repo.financeTransactionsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val financeSummary: StateFlow<FinanceSummary> = financeTransactions
+        .map { FinanceAnalyticsEngine.computeSummary(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, FinanceAnalyticsEngine.computeSummary(emptyList()))
+
     private val _activeSession = MutableStateFlow<ActiveUserSession?>(null)
     val activeSession: StateFlow<ActiveUserSession?> = _activeSession.asStateFlow()
 
@@ -237,11 +252,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _authError.value = null
     }
 
-    fun signIn(accountOrRole: String, password: String) {
+    fun signIn(accountOrRole: String, password: String, enableBiometric: Boolean? = null) {
         viewModelScope.launch {
             _isAuthBusy.value = true
             _authError.value = null
-            val res = repo.authenticateUser(accountOrRole, password)
+            val res = repo.authenticateUser(accountOrRole, password, enableBiometric)
             _isAuthBusy.value = false
             res.onSuccess { session ->
                 _activeSession.value = session
@@ -472,13 +487,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         category: String,
         numberPrefix: String,
         bodyPattern: String,
-        reminderHours: Int
+        reminderHours: Int,
+        renderMode: String = com.example.domain.TemplateRenderMode.KOP_DAN_TTD_PDF
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val imported = PdfService.importPdfTemplate(appContext, uri, name)
+                val id = "tpl_${System.currentTimeMillis()}"
                 val entity = LetterTemplateEntity(
-                    id = "tpl_${System.currentTimeMillis()}",
+                    id = id,
                     name = imported.displayName,
                     category = category,
                     localPdfPath = imported.localPdfPath,
@@ -491,11 +508,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     defaultReminderHours = reminderHours.coerceIn(1, 168)
                 )
-                repo.saveLetterTemplate(entity)
-                _uiMessage.emit("Template PDF '${entity.name}' berhasil diunggah & dijadikan patokan!")
+                val (autoHeaderFrac, autoFooterFrac) = PdfService.detectTemplateCropFractions(imported.localPdfPath)
+                val layoutCfg = TemplateLayoutConfig(
+                    templateId = id,
+                    renderMode = renderMode,
+                    headerHeightFraction = autoHeaderFrac,
+                    footerHeightFraction = autoFooterFrac
+                )
+                repo.saveLetterTemplate(entity, layoutCfg)
+                _uiMessage.emit(
+                    "Template '${entity.name}' diunggah! Kop ${(autoHeaderFrac * 100).toInt()}% & TTD ${(autoFooterFrac * 100).toInt()}% otomatis disesuaikan."
+                )
             }.onFailure {
                 _uiMessage.emit(it.message ?: "Gagal mengimpor PDF template.")
             }
+        }
+    }
+
+    fun updateLetterTemplate(template: LetterTemplateEntity, layoutConfig: TemplateLayoutConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.saveLetterTemplate(template, layoutConfig.copy(templateId = template.id))
+            _uiMessage.emit("Patokan template '${template.name}' berhasil diperbarui!")
         }
     }
 
@@ -515,7 +548,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recipientsInput: List<Triple<String, String, String>>, // name, role/class, contact
         bodyContent: String,
         dueInDays: Int,
-        reminderIntervalHours: Int
+        reminderIntervalHours: Int,
+        formatConfig: LetterFormatConfig = LetterFormatConfig(),
+        onPdfReady: (String, File) -> Unit = { _, _ -> }
     ) {
         val sender = _activeSession.value?.displayName ?: "Panitia PUMPAKTAB"
         viewModelScope.launch(Dispatchers.IO) {
@@ -523,6 +558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val dueMillis = now + (dueInDays.coerceAtLeast(1) * 24L * 3600_000L)
             val letterId = "srt_${UUID.randomUUID().toString().take(8)}"
             val recipientNames = recipientsInput.map { it.first }
+            val layoutCfg = template?.id?.let { templateConfigs.value[it] }
 
             val generatedFile = runCatching {
                 PdfService.generateOfficialLetterPdf(
@@ -535,7 +571,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     bodyContent = bodyContent,
                     dueDateMillis = dueMillis,
                     templatePdfPath = template?.localPdfPath,
-                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath,
+                    layoutConfig = layoutCfg,
+                    formatConfig = formatConfig
                 )
             }.getOrNull()
 
@@ -572,6 +610,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             repo.saveLetterWithReminders(archive, reminders)
+            if (generatedFile != null && generatedFile.exists()) {
+                launch(Dispatchers.Main) {
+                    onPdfReady(title, generatedFile)
+                }
+            }
             _uiMessage.emit("Surat '$letterNumber' diarsipkan & PDF otomatis dibuat!")
         }
     }
@@ -879,9 +922,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     uploadedAt = System.currentTimeMillis()
                 )
                 val sent = repo.saveJuknisDocument(doc)
+                val uploaderRole = _activeSession.value?.role ?: "Panitia"
+                val feedBody = buildString {
+                    append("📘 Dokumen Juknis Diunggah: ${doc.title}")
+                    append("\n• Kategori: ${doc.category} • Fase: ${doc.phase.replaceFirstChar { it.uppercase() }}")
+                    append("\n• Berkas: ${doc.fileName} (${doc.pageCount} halaman)")
+                    if (doc.description.isNotBlank()) {
+                        append("\n• Catatan: ${doc.description}")
+                    }
+                    append("\nBuka menu Agenda → tab Juknis untuk membaca atau mengunduh PDF.")
+                }
+                repo.postFeed(uploader, uploaderRole, feedBody, null)
                 _uiMessage.emit(
-                    if (sent) "Dokumen '${doc.title}' berhasil diunggah ke Drive & disinkronkan!"
-                    else "Dokumen '${doc.title}' tersimpan di perangkat (akan diunggah ke Drive saat online)."
+                    if (sent) "Dokumen '${doc.title}' diunggah ke Drive & otomatis diposting ke Feed!"
+                    else "Dokumen '${doc.title}' tersimpan offline & diposting ke Feed lokal."
                 )
             }.onFailure {
                 _uiMessage.emit("Gagal mengimpor PDF Juknis: ${it.message}")
@@ -949,6 +1003,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Keuangan PUMPAKTAB ---
+
+    fun saveFinanceTransaction(item: FinanceTransaction) {
+        val recorder = _activeSession.value?.displayName ?: "Panitia"
+        viewModelScope.launch {
+            val clean = item.copy(
+                title = item.title.trim(),
+                personInCharge = item.personInCharge.trim(),
+                notes = item.notes.trim(),
+                receiptRef = item.receiptRef.trim(),
+                recordedBy = item.recordedBy.ifBlank { recorder },
+                updatedAt = System.currentTimeMillis()
+            )
+            val sent = repo.saveFinanceTransaction(clean)
+            _uiMessage.emit(
+                if (sent) "Transaksi '${clean.title}' dicatat & disinkronkan!"
+                else "Transaksi '${clean.title}' disimpan offline & siap disinkronkan."
+            )
+        }
+    }
+
+    fun deleteFinanceTransaction(id: String) {
+        viewModelScope.launch {
+            repo.deleteFinanceTransaction(id)
+            _uiMessage.emit("Transaksi keuangan dihapus.")
+        }
+    }
+
+    fun exportFinanceReportPdf(
+        filterLabel: String,
+        transactions: List<FinanceTransaction>,
+        onReady: (File) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val summary = FinanceAnalyticsEngine.computeSummary(transactions)
+                val file = PdfService.generateFinanceReportPdf(
+                    context = appContext,
+                    title = "Laporan Keuangan Panitia PUMPAKTAB",
+                    filterLabel = filterLabel,
+                    summary = summary,
+                    transactions = transactions,
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                )
+                launch(Dispatchers.Main) { onReady(file) }
+                _uiMessage.emit("Laporan Keuangan PDF siap: ${file.name}")
+            }.onFailure {
+                _uiMessage.emit("Gagal membuat PDF Keuangan: ${it.message}")
+            }
+        }
+    }
+
     fun isKeystoreEncryptionActive(): Boolean = SecurityManager.isKeystoreBacked()
 
     private fun parseChecksJson(json: String): Map<String, Boolean> {
@@ -973,6 +1079,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "data" to "data"
             )
             val hasAgendaKey = json.contains("\"agenda\"")
+            val hasKeuanganKey = json.contains("\"keuangan\"")
             val result = mutableMapOf<String, List<String>>()
             obj.keys().forEach { role ->
                 val arr = obj.optJSONArray(role) ?: return@forEach
@@ -986,6 +1093,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (!hasAgendaKey && !list.contains("agenda")) {
                     list.add("agenda")
+                }
+                if (!hasKeuanganKey && !list.contains("keuangan") && (role == "Admin" || role == "Panitia")) {
+                    list.add("keuangan")
                 }
                 result[role] = list.distinct()
             }

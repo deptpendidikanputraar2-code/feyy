@@ -4,9 +4,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
@@ -24,9 +26,17 @@ import androidx.core.content.FileProvider
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScoreValue
 import com.example.domain.ExaminerAssignment
+import com.example.domain.FinanceAnalyticsEngine
+import com.example.domain.FinanceSummary
+import com.example.domain.FinanceTransaction
+import com.example.domain.LetterFormatConfig
 import com.example.domain.OfficerAttendanceRecap
 import com.example.domain.OfficerAttendanceRecord
+import com.example.domain.StudentAttendanceRecap
+import com.example.domain.StudentAttendanceRecord
 import com.example.domain.StudentItem
+import com.example.domain.TemplateLayoutConfig
+import com.example.domain.TemplateRenderMode
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -52,6 +62,19 @@ object PdfService {
 
     fun getJuknisDir(context: Context): File {
         return File(context.filesDir, "juknis_pdfs").apply { if (!exists()) mkdirs() }
+    }
+
+    fun getSignaturesDir(context: Context): File {
+        return File(context.filesDir, "signatures").apply { if (!exists()) mkdirs() }
+    }
+
+    fun saveSignatureBitmap(context: Context, bitmap: Bitmap, slot: String): String {
+        val dir = getSignaturesDir(context)
+        val out = File(dir, "sig_${slot}_${System.currentTimeMillis()}.png")
+        FileOutputStream(out).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 95, fos)
+        }
+        return out.absolutePath
     }
 
     fun importJuknisPdf(context: Context, uri: Uri, fileName: String): Triple<String, Long, Int> {
@@ -163,6 +186,132 @@ object PdfService {
         }.getOrNull()
     }
 
+    private fun readTemplatePageDimensions(templatePdfPath: String?): Pair<Int, Int>? {
+        if (templatePdfPath.isNullOrBlank()) return null
+        val file = File(templatePdfPath)
+        if (!file.exists()) return null
+        return runCatching {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) return null
+                    renderer.openPage(0).use { page ->
+                        val w = page.width.coerceIn(300, 1200)
+                        val h = page.height.coerceIn(400, 1600)
+                        w to h
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Auto-detects clean Kop cutoff (below horizontal Kop rule) and TTD top boundary (above signature ink).
+     * Returns Pair(headerHeightFraction, footerHeightFraction).
+     */
+    fun detectTemplateCropFractions(templatePdfPath: String): Pair<Float, Float> {
+        val dims = readTemplatePageDimensions(templatePdfPath) ?: return 0.135f to 0.30f
+        val sampleW = 420
+        val sampleH = ((sampleW.toFloat() / dims.first.coerceAtLeast(1)) * dims.second).toInt().coerceIn(500, 900)
+        val bmp = renderTemplatePageBitmap(templatePdfPath, sampleW, sampleH) ?: return 0.135f to 0.30f
+
+        return try {
+            val pixels = IntArray(sampleW * sampleH)
+            bmp.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
+
+            fun isDark(px: Int): Boolean {
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                return r < 215 || g < 215 || b < 215
+            }
+
+            // 1. Scan 7%..22% for horizontal divider line (Kop bottom border)
+            val scanStartX = (sampleW * 0.10f).toInt()
+            val scanEndX = (sampleW * 0.90f).toInt()
+            val spanW = (scanEndX - scanStartX).coerceAtLeast(1)
+            val kopMinY = (sampleH * 0.07f).toInt()
+            val kopMaxY = (sampleH * 0.22f).toInt()
+            var detectedLineY = -1
+
+            for (y in kopMinY..kopMaxY) {
+                var darkCount = 0
+                val rowOff = y * sampleW
+                for (x in scanStartX until scanEndX) {
+                    if (isDark(pixels[rowOff + x])) darkCount++
+                }
+                if (darkCount.toFloat() / spanW >= 0.38f) {
+                    detectedLineY = y
+                }
+            }
+
+            val headerFrac = if (detectedLineY > 0) {
+                ((detectedLineY.toFloat() / sampleH) + 0.008f).coerceIn(0.08f, 0.22f)
+            } else {
+                0.135f
+            }
+
+            // 2. Scan upward from 86% up to 58% to find clean whitespace gap above bottom signature block
+            val inkRowThreshold = 3
+            val hasInkRow = BooleanArray(sampleH)
+            for (y in (sampleH * 0.56f).toInt() until (sampleH * 0.92f).toInt()) {
+                var darkCount = 0
+                val rowOff = y * sampleW
+                for (x in scanStartX until scanEndX) {
+                    if (isDark(pixels[rowOff + x])) {
+                        darkCount++
+                        if (darkCount >= inkRowThreshold) break
+                    }
+                }
+                hasInkRow[y] = darkCount >= inkRowThreshold
+            }
+
+            var seenSignatureInk = false
+            var whiteStreak = 0
+            val requiredWhiteRows = (sampleH * 0.026f).toInt().coerceAtLeast(12)
+            var ttdTopY = (sampleH * 0.70f).toInt()
+
+            for (y in (sampleH * 0.85f).toInt() downTo (sampleH * 0.58f).toInt()) {
+                if (hasInkRow[y]) {
+                    seenSignatureInk = true
+                    whiteStreak = 0
+                } else if (seenSignatureInk) {
+                    whiteStreak++
+                    if (whiteStreak >= requiredWhiteRows) {
+                        // y is inside white gap above signatures; y + whiteStreak is top pixel of signature ink
+                        val sigInkTop = y + whiteStreak
+                        val safeTop = (sigInkTop - (sampleH * 0.015f).toInt()).coerceAtLeast(y + 2)
+                        ttdTopY = safeTop
+                        break
+                    }
+                }
+            }
+
+            val footerFrac = (1f - (ttdTopY.toFloat() / sampleH)).coerceIn(0.20f, 0.38f)
+            headerFrac to footerFrac
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun renderTemplatePageBitmap(templatePdfPath: String, targetW: Int, targetH: Int): Bitmap? {
+        val file = File(templatePdfPath)
+        if (!file.exists()) return null
+        return runCatching {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) return null
+                    renderer.openPage(0).use { page ->
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        val bg = Canvas(bmp)
+                        bg.drawColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                        bmp
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
     fun generateOfficialLetterPdf(
         context: Context,
         letterNumber: String,
@@ -173,134 +322,430 @@ object PdfService {
         bodyContent: String,
         dueDateMillis: Long?,
         templatePdfPath: String?,
-        blangkoLogoPath: String? = null
+        blangkoLogoPath: String? = null,
+        layoutConfig: TemplateLayoutConfig? = null,
+        formatConfig: LetterFormatConfig = LetterFormatConfig()
     ): File {
         val doc = PdfDocument()
-        // A4 in points (72 dpi): 595 x 842
-        val pageWidth = 595
-        val pageHeight = 842
-        val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
-        val page = doc.startPage(pageInfo)
-        val canvas = page.canvas
 
-        canvas.drawColor(Color.WHITE)
-
-        // Optional watermark / header strip from uploaded PDF template if available
-        if (!templatePdfPath.isNullOrBlank() && File(templatePdfPath).exists()) {
-            runCatching {
-                ParcelFileDescriptor.open(File(templatePdfPath), ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        if (renderer.pageCount > 0) {
-                            renderer.openPage(0).use { tplPage ->
-                                val bmp = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
-                                val bgCanvas = Canvas(bmp)
-                                bgCanvas.drawColor(Color.WHITE)
-                                tplPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                val alphaPaint = Paint().apply { alpha = 42 }
-                                canvas.drawBitmap(bmp, 0f, 0f, alphaPaint)
-                                bmp.recycle()
-                            }
-                        }
-                    }
-                }
-            }
+        val hasTemplateFile = !templatePdfPath.isNullOrBlank() && File(templatePdfPath).exists()
+        val effectiveRenderMode = when {
+            !hasTemplateFile -> TemplateRenderMode.STANDAR_APP
+            !formatConfig.renderModeOverride.isNullOrBlank() -> formatConfig.renderModeOverride
+            layoutConfig != null -> layoutConfig.renderMode
+            else -> TemplateRenderMode.KOP_DAN_TTD_PDF
         }
 
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#0B4F3A")
-            textSize = 15f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
+        // Preserve exact paper dimensions (A4 / F4 / Folio) from template PDF when template is active
+        val tplDims = if (hasTemplateFile && effectiveRenderMode != TemplateRenderMode.STANDAR_APP) {
+            readTemplatePageDimensions(templatePdfPath)
+        } else null
+        val pageWidth = tplDims?.first ?: 595
+        val pageHeight = tplDims?.second ?: 842
+
+        val headerFrac = (formatConfig.headerHeightFractionOverride
+            ?: layoutConfig?.headerHeightFraction
+            ?: 0.135f).coerceIn(0.05f, 0.45f)
+        val footerFrac = (formatConfig.footerHeightFractionOverride
+            ?: layoutConfig?.footerHeightFraction
+            ?: 0.30f).coerceIn(0.06f, 0.45f)
+        val marginX = (formatConfig.horizontalMarginPtOverride
+            ?: layoutConfig?.horizontalMarginPt
+            ?: 54f).coerceIn(24f, 96f)
+        val topPadAfterKop = (layoutConfig?.bodyTopPaddingPt ?: 12f).coerceIn(0f, 48f)
+
+        val renderScale = 2
+        val tplBitmap = if (hasTemplateFile && effectiveRenderMode != TemplateRenderMode.STANDAR_APP) {
+            renderTemplatePageBitmap(templatePdfPath!!, pageWidth * renderScale, pageHeight * renderScale)
+        } else null
+
+        val typefaceFamily = if (formatConfig.useSerifFont) Typeface.SERIF else Typeface.SANS_SERIF
+        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = formatConfig.fontSizePt.coerceIn(8.5f, 15f)
+            typeface = Typeface.create(typefaceFamily, Typeface.NORMAL)
         }
-        val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#334155")
-            textSize = 10f
-            textAlign = Paint.Align.CENTER
+        val boldPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = formatConfig.fontSizePt.coerceIn(8.5f, 15f)
+            typeface = Typeface.create(typefaceFamily, Typeface.BOLD)
+        }
+        val italicPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1E293B")
+            textSize = (formatConfig.fontSizePt - 0.8f).coerceAtLeast(8.5f)
+            typeface = Typeface.create(typefaceFamily, Typeface.ITALIC)
         }
         val linePaint = Paint().apply {
-            color = Color.parseColor("#0B4F3A")
-            strokeWidth = 2.2f
-        }
-        val thinLinePaint = Paint().apply {
-            color = Color.parseColor("#CBD5E1")
-            strokeWidth = 1f
-        }
-        val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#0F172A")
-            textSize = 10.5f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            strokeWidth = 0.9f
         }
-        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1E293B")
-            textSize = 11f
-        }
-
-        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
-        if (kopLogo != null) {
-            val destRect = RectF(46f, 32f, 94f, 80f)
-            canvas.drawBitmap(kopLogo, null, destRect, null)
-            kopLogo.recycle()
+        val whiteFill = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
         }
 
-        var y = 52f
-        canvas.drawText("MADRASAH DINIYYAH AL-RIFA'IE 2", pageWidth / 2f + 16f, y, titlePaint)
-        y += 16f
-        canvas.drawText("PANITIA UJIAN MUHAFADZOH & TAFTISY (PUMPAKTAB)", pageWidth / 2f + 16f, y, subtitlePaint)
-        y += 14f
-        canvas.drawText("Sekretariat: Kompleks Pondok Pesantren Al-Rifa'ie 2 Gondanglegi Malang", pageWidth / 2f + 16f, y, subtitlePaint)
-        y += 14f
-        canvas.drawLine(44f, y, pageWidth - 44f, y, linePaint)
-        canvas.drawLine(44f, y + 3f, pageWidth - 44f, y + 3f, thinLinePaint)
-
-        y += 26f
-        val dateStr = SimpleDateFormat("dd MMMM yyyy", Locale("id", "ID")).format(Date())
-        canvas.drawText("Nomor      : $letterNumber", 48f, y, bodyPaint)
-        canvas.drawText("Tanggal    : $dateStr", 355f, y, bodyPaint)
-        y += 16f
-        canvas.drawText("Kategori   : $category", 48f, y, bodyPaint)
-        dueDateMillis?.let {
-            val dueStr = SimpleDateFormat("dd MMM yyyy", Locale("id", "ID")).format(Date(it))
-            canvas.drawText("Batas Tindak Lanjut: $dueStr", 355f, y, bodyPaint)
-        }
-        y += 16f
-        canvas.drawText("Perihal    : $title", 48f, y, labelPaint)
-        y += 20f
-
+        val defaultDateStr = SimpleDateFormat("dd MMMM yyyy", Locale("id", "ID")).format(Date())
+        val resolvedDateStr = formatConfig.letterDateText.trim().ifBlank { defaultDateStr }
+        val resolvedPlace = formatConfig.placeText.trim().ifBlank { layoutConfig?.defaultCity ?: "Gondanglegi" }
         val recipientSummary = if (recipients.isEmpty()) "-" else recipients.joinToString(", ")
-        canvas.drawText("Kepada Yth. $recipientSummary", 48f, y, labelPaint)
-        y += 24f
 
         val resolvedBody = bodyContent
             .replace("{{nomor_surat}}", letterNumber)
             .replace("{{perihal}}", title)
-            .replace("{{tanggal}}", dateStr)
+            .replace("{{tanggal}}", resolvedDateStr)
+            .replace("{{tempat}}", resolvedPlace)
             .replace("{{nama_penerima}}", recipientSummary)
             .replace("{{pengirim}}", sender)
 
-        val textWidth = pageWidth - 96
-        val staticLayout = StaticLayout.Builder
+        // Start Page 1
+        var currentPageNum = 1
+        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, currentPageNum).create())
+        var canvas = page.canvas
+        canvas.drawColor(Color.WHITE)
+
+        var cursorY: Float
+        if (tplBitmap != null) {
+            val bmpW = tplBitmap.width
+            val bmpH = tplBitmap.height
+            when (effectiveRenderMode) {
+                TemplateRenderMode.HALAMAN_PENUH_BERSIH -> {
+                    canvas.drawBitmap(
+                        tplBitmap,
+                        Rect(0, 0, bmpW, bmpH),
+                        RectF(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat()),
+                        null
+                    )
+                    val bodyTopY = headerFrac * pageHeight
+                    val bodyBottomY = if (formatConfig.signatureMode == "TEMPLATE_ORIGINAL") {
+                        (1f - footerFrac) * pageHeight
+                    } else {
+                        pageHeight - 28f
+                    }
+                    canvas.drawRect(20f, bodyTopY, pageWidth - 20f, bodyBottomY, whiteFill)
+                    cursorY = bodyTopY + topPadAfterKop
+                }
+                else -> {
+                    val kopSrcBottom = (bmpH * headerFrac).toInt().coerceIn(1, bmpH)
+                    val kopDstBottom = pageHeight * headerFrac
+                    canvas.drawBitmap(
+                        tplBitmap,
+                        Rect(0, 0, bmpW, kopSrcBottom),
+                        RectF(0f, 0f, pageWidth.toFloat(), kopDstBottom),
+                        null
+                    )
+                    cursorY = kopDstBottom + topPadAfterKop
+                }
+            }
+        } else {
+            // Standar Kop Madrasah APK (only used when no template or mode == STANDAR_APP)
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#0B4F3A")
+                textSize = 15f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#334155")
+                textSize = 10f
+                textAlign = Paint.Align.CENTER
+            }
+            val greenLinePaint = Paint().apply {
+                color = Color.parseColor("#0B4F3A")
+                strokeWidth = 2.2f
+            }
+            val thinLinePaint = Paint().apply {
+                color = Color.parseColor("#CBD5E1")
+                strokeWidth = 1f
+            }
+            val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+            if (kopLogo != null) {
+                canvas.drawBitmap(kopLogo, null, RectF(marginX, 30f, marginX + 46f, 76f), null)
+                kopLogo.recycle()
+            }
+            var y = 50f
+            canvas.drawText("MADRASAH DINIYYAH AL-RIFA'IE 2", pageWidth / 2f + 16f, y, titlePaint)
+            y += 15f
+            canvas.drawText("PANITIA UJIAN MUHAFADZOH & TAFTISY (PUMPAKTAB)", pageWidth / 2f + 16f, y, subtitlePaint)
+            y += 14f
+            canvas.drawText("Sekretariat: Kompleks Pondok Pesantren Al-Rifa'ie 2 Gondanglegi Malang", pageWidth / 2f + 16f, y, subtitlePaint)
+            y += 14f
+            canvas.drawLine(marginX, y, pageWidth - marginX, y, greenLinePaint)
+            canvas.drawLine(marginX, y + 3f, pageWidth - marginX, y + 3f, thinLinePaint)
+            cursorY = y + 22f
+        }
+
+        // Metadata Header Block
+        val dateTextFormatted = "$resolvedPlace, $resolvedDateStr"
+        if (formatConfig.showMetadataBlock) {
+            if (formatConfig.datePosition == "TOP_RIGHT") {
+                val rightDatePaint = TextPaint(bodyPaint).apply { textAlign = Paint.Align.RIGHT }
+                canvas.drawText(dateTextFormatted, pageWidth - marginX, cursorY, rightDatePaint)
+            }
+
+            val labelW = 68f
+            val colonX = marginX + labelW
+            val valueX = colonX + 10f
+            canvas.drawText("Nomor", marginX, cursorY, bodyPaint)
+            canvas.drawText(": $letterNumber", colonX, cursorY, bodyPaint)
+            cursorY += 16f
+
+            val lamp = formatConfig.attachmentText.trim().ifBlank { "-" }
+            canvas.drawText("Lampiran", marginX, cursorY, bodyPaint)
+            canvas.drawText(": $lamp", colonX, cursorY, bodyPaint)
+            cursorY += 16f
+
+            canvas.drawText("Perihal", marginX, cursorY, bodyPaint)
+            canvas.drawText(": ", colonX, cursorY, bodyPaint)
+            val perihalLayout = StaticLayout.Builder
+                .obtain(title, 0, title.length, boldPaint, ((pageWidth - marginX) - valueX).toInt().coerceAtLeast(120))
+                .build()
+            canvas.save()
+            canvas.translate(valueX, cursorY - boldPaint.textSize + 2f)
+            perihalLayout.draw(canvas)
+            canvas.restore()
+            cursorY += perihalLayout.height.toFloat().coerceAtLeast(16f) + 10f
+
+            if (recipients.isNotEmpty()) {
+                canvas.drawText("Kepada Yth.", marginX, cursorY, bodyPaint)
+                cursorY += 15f
+                val recBlockText = recipients.joinToString("\n")
+                val recLayout = StaticLayout.Builder
+                    .obtain(recBlockText, 0, recBlockText.length, boldPaint, (pageWidth - marginX * 2f).toInt().coerceAtLeast(180))
+                    .build()
+                canvas.save()
+                canvas.translate(marginX, cursorY - boldPaint.textSize + 2f)
+                recLayout.draw(canvas)
+                canvas.restore()
+                cursorY += recLayout.height.toFloat().coerceAtLeast(15f) + 4f
+                canvas.drawText("Di tempat", marginX + 10f, cursorY, bodyPaint)
+                cursorY += 20f
+            } else {
+                cursorY += 8f
+            }
+        }
+
+        // Body Layout with Alignment, Font Size, Line Spacing & Clean Pagination
+        val textWidth = (pageWidth - marginX * 2f).toInt().coerceAtLeast(180)
+        val layoutAlign = when (formatConfig.textAlign.uppercase(Locale.ROOT)) {
+            "CENTER" -> Layout.Alignment.ALIGN_CENTER
+            else -> Layout.Alignment.ALIGN_NORMAL
+        }
+        val builder = StaticLayout.Builder
             .obtain(resolvedBody, 0, resolvedBody.length, bodyPaint, textWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(4f, 1.15f)
-            .build()
+            .setAlignment(layoutAlign)
+            .setLineSpacing(2f, formatConfig.lineSpacingMult.coerceIn(1.0f, 1.8f))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && formatConfig.textAlign.equals("JUSTIFY", ignoreCase = true)) {
+            builder.setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD)
+        }
+        val bodyLayout = builder.build()
 
-        canvas.save()
-        canvas.translate(48f, y)
-        staticLayout.draw(canvas)
-        canvas.restore()
+        val hasBottomDateInTpl = formatConfig.datePosition == "BOTTOM_RIGHT" &&
+            formatConfig.signatureMode == "TEMPLATE_ORIGINAL" &&
+            tplBitmap != null &&
+            (effectiveRenderMode == TemplateRenderMode.KOP_DAN_TTD_PDF || effectiveRenderMode == TemplateRenderMode.HALAMAN_PENUH_BERSIH)
 
-        val sigY = (y + staticLayout.height + 54f).coerceAtMost(pageHeight - 130f)
-        canvas.drawText("Hormat kami,", 390f, sigY, bodyPaint)
-        canvas.drawText(sender.ifBlank { "Panitia PUMPAKTAB" }, 390f, sigY + 14f, labelPaint)
-        canvas.drawLine(390f, sigY + 62f, 535f, sigY + 62f, thinLinePaint)
-        canvas.drawText("Madrasah Diniyyah Al-Rifa'ie 2", 390f, sigY + 76f, subtitlePaint.apply { textAlign = Paint.Align.LEFT })
+        val sigReservedHeight = when (formatConfig.signatureMode) {
+            "TANPA_TTD" -> if (formatConfig.datePosition == "BOTTOM_RIGHT") 54f else 34f
+            "TEMPLATE_ORIGINAL" -> if (tplBitmap != null && effectiveRenderMode != TemplateRenderMode.KOP_PDF_SAJA) {
+                (pageHeight * footerFrac + if (hasBottomDateInTpl) 22f else 0f).coerceAtLeast(100f)
+            } else 156f
+            else -> 158f
+        }
 
+        var lineIdx = 0
+        while (lineIdx < bodyLayout.lineCount) {
+            val bottomLimit = pageHeight - sigReservedHeight - 10f
+            if (cursorY + 18f > bottomLimit) {
+                doc.finishPage(page)
+                currentPageNum++
+                page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, currentPageNum).create())
+                canvas = page.canvas
+                canvas.drawColor(Color.WHITE)
+                cursorY = 54f
+            }
+
+            val firstLineOnPage = lineIdx
+            val firstLineTop = bodyLayout.getLineTop(firstLineOnPage)
+            var lastLineOnPage = firstLineOnPage
+            while (lastLineOnPage + 1 < bodyLayout.lineCount) {
+                val nextBottom = bodyLayout.getLineBottom(lastLineOnPage + 1) - firstLineTop
+                if (cursorY + nextBottom > pageHeight - sigReservedHeight - 8f) break
+                lastLineOnPage++
+            }
+
+            val sliceHeight = bodyLayout.getLineBottom(lastLineOnPage) - firstLineTop
+            canvas.save()
+            canvas.translate(marginX, cursorY - firstLineTop)
+            canvas.clipRect(0f, firstLineTop.toFloat(), textWidth.toFloat(), (firstLineTop + sliceHeight).toFloat())
+            bodyLayout.draw(canvas)
+            canvas.restore()
+
+            cursorY += sliceHeight + 8f
+            lineIdx = lastLineOnPage + 1
+        }
+
+        // Signature / Footer Rendering
+        val bottomDateLine = if (formatConfig.datePosition == "BOTTOM_RIGHT") dateTextFormatted else ""
+        val titleBelowName = formatConfig.signatureTitlePosition != "ABOVE_SIG"
+        val footerTopY = (pageHeight - sigReservedHeight).coerceAtLeast(cursorY + 12f)
+
+        when (formatConfig.signatureMode) {
+            "TANPA_TTD" -> {
+                if (bottomDateLine.isNotBlank()) {
+                    val rightDatePaint = TextPaint(bodyPaint).apply { textAlign = Paint.Align.RIGHT }
+                    canvas.drawText(bottomDateLine, pageWidth - marginX, (cursorY + 18f).coerceAtMost(pageHeight - 30f), rightDatePaint)
+                }
+            }
+            "TEMPLATE_ORIGINAL" -> {
+                if (tplBitmap != null &&
+                    (effectiveRenderMode == TemplateRenderMode.KOP_DAN_TTD_PDF || effectiveRenderMode == TemplateRenderMode.HALAMAN_PENUH_BERSIH)
+                ) {
+                    val bmpW = tplBitmap.width
+                    val bmpH = tplBitmap.height
+                    val srcTop = (bmpH * (1f - footerFrac)).toInt().coerceIn(0, bmpH - 1)
+                    val dstTop = pageHeight * (1f - footerFrac)
+                    if (bottomDateLine.isNotBlank()) {
+                        val rightDatePaint = TextPaint(bodyPaint).apply { textAlign = Paint.Align.RIGHT }
+                        canvas.drawText(bottomDateLine, pageWidth - marginX, (dstTop - 8f).coerceAtLeast(cursorY + 14f), rightDatePaint)
+                    }
+                    if (effectiveRenderMode == TemplateRenderMode.KOP_DAN_TTD_PDF || currentPageNum > 1) {
+                        canvas.drawBitmap(
+                            tplBitmap,
+                            Rect(0, srcTop, bmpW, bmpH),
+                            RectF(0f, dstTop, pageWidth.toFloat(), pageHeight.toFloat()),
+                            null
+                        )
+                    }
+                } else {
+                    drawSingleSignatureBlock(
+                        canvas = canvas,
+                        dateLine = bottomDateLine,
+                        title = formatConfig.signer1Title.ifBlank { "Ketua Panitia" },
+                        name = formatConfig.signer1Name.ifBlank { sender.ifBlank { "Admin PUMPAKTAB" } },
+                        sigPath = formatConfig.signer1SignaturePath,
+                        centerX = pageWidth - marginX - 95f,
+                        startY = footerTopY.coerceAtMost(pageHeight - 144f),
+                        titleBelowName = titleBelowName,
+                        bodyPaint = bodyPaint,
+                        boldPaint = boldPaint,
+                        italicPaint = italicPaint,
+                        linePaint = linePaint
+                    )
+                }
+            }
+            "IN_APP_SINGLE" -> {
+                drawSingleSignatureBlock(
+                    canvas = canvas,
+                    dateLine = bottomDateLine,
+                    title = formatConfig.signer1Title.ifBlank { "Ketua Panitia" },
+                    name = formatConfig.signer1Name.ifBlank { sender.ifBlank { "Admin PUMPAKTAB" } },
+                    sigPath = formatConfig.signer1SignaturePath,
+                    centerX = pageWidth - marginX - 95f,
+                    startY = footerTopY.coerceAtMost(pageHeight - 144f),
+                    titleBelowName = titleBelowName,
+                    bodyPaint = bodyPaint,
+                    boldPaint = boldPaint,
+                    italicPaint = italicPaint,
+                    linePaint = linePaint
+                )
+            }
+            "IN_APP_DOUBLE" -> {
+                val baseSigY = footerTopY.coerceAtMost(pageHeight - 144f)
+                val leftCenterX = marginX + 95f
+                val rightCenterX = pageWidth - marginX - 95f
+                drawSingleSignatureBlock(
+                    canvas = canvas,
+                    dateLine = "",
+                    title = formatConfig.signer1Title.ifBlank { "Ketua Dewan Harian" },
+                    name = formatConfig.signer1Name.ifBlank { sender.ifBlank { "Ketua" } },
+                    sigPath = formatConfig.signer1SignaturePath,
+                    centerX = leftCenterX,
+                    startY = baseSigY,
+                    titleBelowName = titleBelowName,
+                    bodyPaint = bodyPaint,
+                    boldPaint = boldPaint,
+                    italicPaint = italicPaint,
+                    linePaint = linePaint
+                )
+                drawSingleSignatureBlock(
+                    canvas = canvas,
+                    dateLine = bottomDateLine,
+                    title = formatConfig.signer2Title.ifBlank { "Sekretaris Umum" },
+                    name = formatConfig.signer2Name.ifBlank { "Sekretaris" },
+                    sigPath = formatConfig.signer2SignaturePath,
+                    centerX = rightCenterX,
+                    startY = baseSigY,
+                    titleBelowName = titleBelowName,
+                    bodyPaint = bodyPaint,
+                    boldPaint = boldPaint,
+                    italicPaint = italicPaint,
+                    linePaint = linePaint
+                )
+            }
+        }
+
+        tplBitmap?.recycle()
         doc.finishPage(page)
 
         val outFile = File(getExportsDir(context), "Surat_${System.currentTimeMillis()}.pdf")
         FileOutputStream(outFile).use { doc.writeTo(it) }
         doc.close()
         return outFile
+    }
+
+    private fun drawSingleSignatureBlock(
+        canvas: Canvas,
+        dateLine: String,
+        title: String,
+        name: String,
+        sigPath: String,
+        centerX: Float,
+        startY: Float,
+        titleBelowName: Boolean,
+        bodyPaint: TextPaint,
+        boldPaint: TextPaint,
+        italicPaint: TextPaint,
+        linePaint: Paint
+    ) {
+        val centeredBody = TextPaint(bodyPaint).apply { textAlign = Paint.Align.CENTER }
+        val centeredBold = TextPaint(boldPaint).apply { textAlign = Paint.Align.CENTER }
+        val centeredItalic = TextPaint(italicPaint).apply { textAlign = Paint.Align.CENTER }
+
+        var y = startY
+        if (dateLine.isNotBlank()) {
+            canvas.drawText(dateLine, centerX, y, centeredBody)
+        }
+        y += 16f
+
+        if (!titleBelowName) {
+            canvas.drawText(title, centerX, y, centeredBody)
+            y += 6f
+        }
+
+        val sigHeight = 56f
+        val sigTop = y
+        val sigBottom = sigTop + sigHeight
+        if (sigPath.isNotBlank() && File(sigPath).exists()) {
+            runCatching {
+                val bmp = BitmapFactory.decodeFile(sigPath)
+                if (bmp != null) {
+                    val aspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1)
+                    val targetW = (sigHeight * aspect).coerceIn(56f, 156f)
+                    val dst = RectF(centerX - targetW / 2f, sigTop, centerX + targetW / 2f, sigBottom)
+                    canvas.drawBitmap(bmp, null, dst, null)
+                    bmp.recycle()
+                }
+            }
+        }
+
+        val nameY = sigBottom + 14f
+        canvas.drawText(name, centerX, nameY, centeredBold)
+        val textW = boldPaint.measureText(name).coerceAtLeast(90f)
+        canvas.drawLine(centerX - textW / 2f, nameY + 3f, centerX + textW / 2f, nameY + 3f, linePaint)
+
+        if (titleBelowName) {
+            canvas.drawText(title, centerX, nameY + 15f, centeredItalic)
+        }
     }
 
     fun generateDataSantriPdf(
@@ -463,8 +908,16 @@ object PdfService {
                 bodyPaint.textAlign = Paint.Align.LEFT
                 canvas.drawLine(left + 8f, top + 36f, left + cardW - 8f, top + 36f, borderPaint)
 
-                canvas.drawText(student.name.uppercase().take(28), left + 10f, top + 52f, boldPaint)
+                canvas.drawText(student.name.uppercase().take(22), left + 10f, top + 52f, boldPaint)
                 canvas.drawText("Kelas: ${student.classId} (${student.gender})", left + 10f, top + 66f, bodyPaint)
+                runCatching {
+                    val qrBmp = QrAttendanceManager.generateQrBitmap(
+                        QrAttendanceManager.encodeStudentQr(student),
+                        160
+                    )
+                    canvas.drawBitmap(qrBmp, null, RectF(left + cardW - 44f, top + 39f, left + cardW - 10f, top + 73f), null)
+                    qrBmp.recycle()
+                }
 
                 fun muhLabel(phase: String): String = scoresMap[phase]?.get(student.id)?.let {
                     if (it.bayan == "G") "Ghoib" else "${it.score.ifBlank { "-" }}(${it.bayan.ifBlank { "-" }})"
@@ -851,6 +1304,371 @@ object PdfService {
         kopLogo?.recycle()
 
         val outFile = File(getExportsDir(context), "Kartu_QR_Petugas_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(outFile).use { doc.writeTo(it) }
+        doc.close()
+        return outFile
+    }
+
+    fun generateFinanceReportPdf(
+        context: Context,
+        title: String,
+        filterLabel: String,
+        summary: FinanceSummary,
+        transactions: List<FinanceTransaction>,
+        blangkoLogoPath: String? = null
+    ): File {
+        val doc = PdfDocument()
+        val pageWidth = 595
+        val pageHeight = 842
+        val rowsPerPage = 22
+        val chunks = transactions.chunked(rowsPerPage).ifEmpty { listOf(emptyList()) }
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 14f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569")
+            textSize = 9.5f
+            textAlign = Paint.Align.CENTER
+        }
+        val cardBg = Paint().apply {
+            color = Color.parseColor("#F1F5F9")
+            style = Paint.Style.FILL
+        }
+        val headerBg = Paint().apply {
+            color = Color.parseColor("#0B4F3A")
+            style = Paint.Style.FILL
+        }
+        val headerText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 8.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 8.5f
+        }
+        val boldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 8.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val incomePaint = Paint(boldPaint).apply { color = Color.parseColor("#047857") }
+        val expensePaint = Paint(boldPaint).apply { color = Color.parseColor("#BE123C") }
+        val borderPaint = Paint().apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 0.8f
+        }
+
+        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+        val genDate = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("id", "ID")).format(Date())
+
+        chunks.forEachIndexed { pageIdx, pageRows ->
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIdx + 1).create())
+            val canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+
+            if (kopLogo != null) {
+                canvas.drawBitmap(kopLogo, null, RectF(32f, 22f, 66f, 56f), null)
+            }
+            canvas.drawText(title.uppercase(Locale.ROOT), pageWidth / 2f + 12f, 38f, titlePaint)
+            canvas.drawText(
+                "$filterLabel  |  Dicetak: $genDate  |  Hal ${pageIdx + 1}/${chunks.size}",
+                pageWidth / 2f + 12f,
+                54f,
+                subPaint
+            )
+
+            var y = 72f
+            if (pageIdx == 0) {
+                canvas.drawRoundRect(RectF(32f, y, pageWidth - 32f, y + 48f), 8f, 8f, cardBg)
+                canvas.drawRoundRect(RectF(32f, y, pageWidth - 32f, y + 48f), 8f, 8f, borderPaint)
+                canvas.drawText("TOTAL PEMASUKAN", 46f, y + 17f, subPaint.apply { textAlign = Paint.Align.LEFT })
+                canvas.drawText(FinanceAnalyticsEngine.formatRupiah(summary.totalIncome), 46f, y + 34f, incomePaint)
+
+                canvas.drawText("TOTAL PENGELUARAN", 220f, y + 17f, subPaint)
+                canvas.drawText(FinanceAnalyticsEngine.formatRupiah(summary.totalExpense), 220f, y + 34f, expensePaint)
+
+                canvas.drawText("SALDO AKHIR KAS", 404f, y + 17f, subPaint)
+                canvas.drawText(FinanceAnalyticsEngine.formatRupiah(summary.balance), 404f, y + 34f, boldPaint)
+                y += 62f
+            }
+
+            val colX = floatArrayOf(32f, 56f, 120f, 274f, 362f, 434f, 563f)
+            val rowH = 24f
+            canvas.drawRect(colX.first(), y, colX.last(), y + rowH, headerBg)
+            val headers = listOf("NO", "TANGGAL", "URAIAN TRANSAKSI", "KATEGORI", "JENIS", "NOMINAL")
+            headers.forEachIndexed { idx, h ->
+                canvas.drawText(h, colX[idx] + 4f, y + 16f, headerText)
+            }
+            y += rowH
+
+            pageRows.forEachIndexed { idx, item ->
+                val no = pageIdx * rowsPerPage + idx + 1
+                canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
+                for (c in 1 until colX.size - 1) {
+                    canvas.drawLine(colX[c], y, colX[c], y + rowH, borderPaint)
+                }
+                val isIncome = item.type.equals("PEMASUKAN", ignoreCase = true)
+                canvas.drawText(no.toString(), colX[0] + 5f, y + 15f, cellPaint)
+                canvas.drawText(item.dateText.take(12), colX[1] + 4f, y + 15f, cellPaint)
+                canvas.drawText(item.title.take(26), colX[2] + 4f, y + 15f, boldPaint)
+                canvas.drawText(item.category.take(15), colX[3] + 4f, y + 15f, cellPaint)
+                canvas.drawText(
+                    if (isIncome) "Masuk" else "Keluar",
+                    colX[4] + 4f,
+                    y + 15f,
+                    if (isIncome) incomePaint else expensePaint
+                )
+                val nominalTxt = (if (isIncome) "+" else "-") + FinanceAnalyticsEngine.formatRupiah(item.amount)
+                canvas.drawText(
+                    nominalTxt.take(19),
+                    colX[5] + 4f,
+                    y + 15f,
+                    if (isIncome) incomePaint else expensePaint
+                )
+                y += rowH
+            }
+
+            doc.finishPage(page)
+        }
+        kopLogo?.recycle()
+
+        val outFile = File(getExportsDir(context), "Laporan_Keuangan_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(outFile).use { doc.writeTo(it) }
+        doc.close()
+        return outFile
+    }
+
+    fun generateStudentBarcodeCardsPdf(
+        context: Context,
+        students: List<StudentItem>,
+        blangkoLogoPath: String? = null
+    ): File {
+        val doc = PdfDocument()
+        // F4 Portrait (609 x 935 pt), 3 kolom x 4 baris = 12 kartu per halaman
+        val pageWidth = 609
+        val pageHeight = 935
+        val chunks = students.chunked(12).ifEmpty { listOf(emptyList()) }
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 13f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569")
+            textSize = 9f
+            textAlign = Paint.Align.CENTER
+        }
+        val cardBorder = Paint().apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 1.2f
+        }
+        val headerTagText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 8f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 9.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569")
+            textSize = 7.8f
+            textAlign = Paint.Align.CENTER
+        }
+        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 7.2f
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.CENTER
+        }
+
+        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+
+        chunks.forEachIndexed { pageIdx, pageItems ->
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIdx + 1).create())
+            val canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+
+            if (kopLogo != null) {
+                canvas.drawBitmap(kopLogo, null, RectF(24f, 16f, 52f, 44f), null)
+            }
+            canvas.drawText("KARTU BARCODE ABSENSI CEPAT SANTRI", pageWidth / 2f + 10f, 30f, titlePaint)
+            canvas.drawText(
+                "Jezerkan di meja untuk Scan Massal Multi-Kartu sekaligus • Hal ${pageIdx + 1}/${chunks.size}",
+                pageWidth / 2f + 10f,
+                44f,
+                subPaint
+            )
+
+            val marginX = 20f
+            val startY = 58f
+            val gapX = 10f
+            val gapY = 10f
+            val cardW = (pageWidth - marginX * 2 - gapX * 2) / 3f
+            val cardH = (pageHeight - startY - 22f - gapY * 3) / 4f
+
+            pageItems.forEachIndexed { idx, student ->
+                val col = idx % 3
+                val row = idx / 3
+                val left = marginX + col * (cardW + gapX)
+                val top = startY + row * (cardH + gapY)
+                val cx = left + cardW / 2f
+
+                canvas.drawRoundRect(RectF(left, top, left + cardW, top + cardH), 10f, 10f, cardBorder)
+
+                val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = QrAttendanceManager.distinctAccentColorInt(student.id)
+                    style = Paint.Style.FILL
+                }
+                canvas.drawRoundRect(RectF(left, top, left + cardW, top + 24f), 10f, 10f, bandPaint)
+                canvas.drawRect(left, top + 14f, left + cardW, top + 24f, bandPaint)
+                canvas.drawText(
+                    "SANTRI • ${student.classId} (${student.gender})".take(26),
+                    cx,
+                    top + 16f,
+                    headerTagText
+                )
+
+                canvas.drawText(student.name.take(22), cx, top + 40f, namePaint)
+
+                val qrSize = 78f
+                val qrBmp = QrAttendanceManager.generateQrBitmap(
+                    QrAttendanceManager.encodeStudentQr(student),
+                    240
+                )
+                canvas.drawBitmap(qrBmp, null, RectF(cx - qrSize / 2f, top + 46f, cx + qrSize / 2f, top + 46f + qrSize), null)
+                qrBmp.recycle()
+
+                val compact = QrAttendanceManager.encodeStudentCompactCode(student)
+                val barBmp = QrAttendanceManager.generateCode128Bitmap(compact, 320, 72)
+                val barW = cardW - 26f
+                val barTop = top + 130f
+                canvas.drawBitmap(barBmp, null, RectF(cx - barW / 2f, barTop, cx + barW / 2f, barTop + 34f), null)
+                barBmp.recycle()
+
+                canvas.drawText(compact, cx, barTop + 45f, codePaint)
+                canvas.drawText("PUMPAKTAB • Scan QR / Barcode", cx, top + cardH - 8f, metaPaint)
+            }
+
+            doc.finishPage(page)
+        }
+        kopLogo?.recycle()
+
+        val outFile = File(getExportsDir(context), "Kartu_Barcode_Santri_${System.currentTimeMillis()}.pdf")
+        FileOutputStream(outFile).use { doc.writeTo(it) }
+        doc.close()
+        return outFile
+    }
+
+    fun generateStudentAttendanceRecapPdf(
+        context: Context,
+        title: String,
+        subtitle: String,
+        recaps: List<StudentAttendanceRecap>,
+        blangkoLogoPath: String? = null
+    ): File {
+        val doc = PdfDocument()
+        val pageWidth = 595
+        val pageHeight = 842
+        val rowsPerPage = 26
+        val chunks = recaps.chunked(rowsPerPage).ifEmpty { listOf(emptyList()) }
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569")
+            textSize = 9.5f
+            textAlign = Paint.Align.CENTER
+        }
+        val headerBg = Paint().apply {
+            color = Color.parseColor("#0F172A")
+            style = Paint.Style.FILL
+        }
+        val headerText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 8.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 8.5f
+        }
+        val borderPaint = Paint().apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 0.8f
+        }
+
+        val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+        val genDate = SimpleDateFormat("dd MMM yyyy HH:mm", Locale("id", "ID")).format(Date())
+
+        chunks.forEachIndexed { pageIdx, pageRows ->
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIdx + 1).create())
+            val canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+
+            if (kopLogo != null) {
+                canvas.drawBitmap(kopLogo, null, RectF(32f, 22f, 64f, 54f), null)
+            }
+            canvas.drawText(title.uppercase(Locale.ROOT), pageWidth / 2f + 12f, 36f, titlePaint)
+            canvas.drawText(
+                "$subtitle • Dicetak: $genDate • Hal ${pageIdx + 1}/${chunks.size}",
+                pageWidth / 2f + 12f,
+                52f,
+                subPaint
+            )
+
+            val colX = floatArrayOf(32f, 56f, 224f, 286f, 330f, 372f, 412f, 452f, 496f, 563f)
+            var y = 72f
+            val rowH = 24f
+
+            canvas.drawRect(colX.first(), y, colX.last(), y + rowH, headerBg)
+            val headers = listOf("NO", "NAMA SANTRI", "KELAS", "HDR", "TLT", "IZN", "SKT", "ALP", "%")
+            headers.forEachIndexed { idx, h ->
+                canvas.drawText(h, colX[idx] + 4f, y + 16f, headerText)
+            }
+            y += rowH
+
+            pageRows.forEachIndexed { idx, r ->
+                val no = pageIdx * rowsPerPage + idx + 1
+                canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
+                for (c in 1 until colX.size - 1) {
+                    canvas.drawLine(colX[c], y, colX[c], y + rowH, borderPaint)
+                }
+                canvas.drawText(no.toString(), colX[0] + 5f, y + 15f, cellPaint)
+                canvas.drawText(r.studentName.take(26), colX[1] + 4f, y + 15f, cellPaint)
+                canvas.drawText(r.classId.take(9), colX[2] + 4f, y + 15f, cellPaint)
+                canvas.drawText(r.hadirCount.toString(), colX[3] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.telatCount.toString(), colX[4] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.izinCount.toString(), colX[5] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.sakitCount.toString(), colX[6] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.alphaCount.toString(), colX[7] + 8f, y + 15f, cellPaint)
+                canvas.drawText("${r.attendanceRatePercent}%", colX[8] + 8f, y + 15f, cellPaint)
+                y += rowH
+            }
+
+            doc.finishPage(page)
+        }
+        kopLogo?.recycle()
+
+        val outFile = File(getExportsDir(context), "Rekap_Absensi_Santri_${System.currentTimeMillis()}.pdf")
         FileOutputStream(outFile).use { doc.writeTo(it) }
         doc.close()
         return outFile

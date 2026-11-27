@@ -32,7 +32,10 @@ data class UserPrefsState(
     val examSchedulesJson: String = "[]",
     val examinerAssignmentsJson: String = "[]",
     val officerAttendanceJson: String = "[]",
-    val juknisDocumentsJson: String = "[]"
+    val studentAttendanceJson: String = "[]",
+    val juknisDocumentsJson: String = "[]",
+    val templateConfigsJson: String = "{}",
+    val financeTransactionsJson: String = "[]"
 )
 
 class SettingsPreferences(private val context: Context) {
@@ -54,7 +57,10 @@ class SettingsPreferences(private val context: Context) {
         val EXAM_SCHEDULES_JSON = stringPreferencesKey("exam_schedules_json")
         val EXAMINER_ASSIGNMENTS_JSON = stringPreferencesKey("examiner_assignments_json")
         val OFFICER_ATTENDANCE_JSON = stringPreferencesKey("officer_attendance_json")
+        val STUDENT_ATTENDANCE_JSON = stringPreferencesKey("student_attendance_json")
         val JUKNIS_DOCUMENTS_JSON = stringPreferencesKey("juknis_documents_json")
+        val TEMPLATE_CONFIGS_JSON = stringPreferencesKey("template_configs_json")
+        val FINANCE_TRANSACTIONS_JSON = stringPreferencesKey("finance_transactions_json")
     }
 
     val prefsFlow: Flow<UserPrefsState> = context.dataStore.data.map { prefs ->
@@ -76,7 +82,10 @@ class SettingsPreferences(private val context: Context) {
             examSchedulesJson = prefs[Keys.EXAM_SCHEDULES_JSON] ?: "[]",
             examinerAssignmentsJson = prefs[Keys.EXAMINER_ASSIGNMENTS_JSON] ?: "[]",
             officerAttendanceJson = prefs[Keys.OFFICER_ATTENDANCE_JSON] ?: "[]",
-            juknisDocumentsJson = prefs[Keys.JUKNIS_DOCUMENTS_JSON] ?: "[]"
+            studentAttendanceJson = prefs[Keys.STUDENT_ATTENDANCE_JSON] ?: "[]",
+            juknisDocumentsJson = prefs[Keys.JUKNIS_DOCUMENTS_JSON] ?: "[]",
+            templateConfigsJson = prefs[Keys.TEMPLATE_CONFIGS_JSON] ?: "{}",
+            financeTransactionsJson = prefs[Keys.FINANCE_TRANSACTIONS_JSON] ?: "[]"
         )
     }
 
@@ -187,7 +196,19 @@ class SettingsPreferences(private val context: Context) {
         context.dataStore.edit { it[Keys.OFFICER_ATTENDANCE_JSON] = json }
     }
 
+    suspend fun setStudentAttendanceJson(json: String) {
+        context.dataStore.edit { it[Keys.STUDENT_ATTENDANCE_JSON] = json }
+    }
+
     suspend fun setJuknisDocumentsJson(json: String) {
         context.dataStore.edit { it[Keys.JUKNIS_DOCUMENTS_JSON] = json }
+    }
+
+    suspend fun setTemplateConfigsJson(json: String) {
+        context.dataStore.edit { it[Keys.TEMPLATE_CONFIGS_JSON] = json }
+    }
+
+    suspend fun setFinanceTransactionsJson(json: String) {
+        context.dataStore.edit { it[Keys.FINANCE_TRANSACTIONS_JSON] = json }
     }
 }

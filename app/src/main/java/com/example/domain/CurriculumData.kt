@@ -7,11 +7,11 @@ object CurriculumData {
 
     val ROLES = listOf("Admin", "Penyimak", "Korektor", "Panitia", "Wali Kelas")
 
-    val MENU_IDS = listOf("dash", "nilai", "data", "agenda", "surat", "feed", "set")
+    val MENU_IDS = listOf("dash", "nilai", "data", "agenda", "keuangan", "surat", "feed", "set")
 
     val DEFAULT_MENU_ACCESS: Map<String, List<String>> = mapOf(
-        "Admin" to listOf("dash", "nilai", "data", "agenda", "surat", "feed", "set"),
-        "Panitia" to listOf("dash", "nilai", "data", "agenda", "surat", "feed", "set"),
+        "Admin" to listOf("dash", "nilai", "data", "agenda", "keuangan", "surat", "feed", "set"),
+        "Panitia" to listOf("dash", "nilai", "data", "agenda", "keuangan", "surat", "feed", "set"),
         "Penyimak" to listOf("dash", "nilai", "data", "agenda", "feed"),
         "Korektor" to listOf("dash", "nilai", "data", "agenda", "feed"),
         "Wali Kelas" to listOf("dash", "data", "agenda", "surat", "feed")

@@ -4,11 +4,15 @@ import com.example.core.FeedTimeFormatter
 import com.example.core.QrAttendanceManager
 import com.example.core.QrResolveResult
 import com.example.core.SecurityManager
+import com.example.data.BiometricSessionPolicy
+import com.example.data.local.UserAccountEntity
 import com.example.domain.CurriculumData
 import com.example.domain.DashboardAnalyticsEngine
 import com.example.domain.ExamKind
 import com.example.domain.ExamScoreValue
 import com.example.domain.ExaminerAssignment
+import com.example.domain.FinanceAnalyticsEngine
+import com.example.domain.FinanceTransaction
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
 import com.example.domain.RemidiDashboardFilter
@@ -371,5 +375,106 @@ class DashboardAnalyticsTest {
 
         val resNotFound = QrAttendanceManager.resolveScannedQr("QR_TIDAK_DIKENAL", list)
         assertTrue(resNotFound is QrResolveResult.NotFound)
+    }
+
+    @Test
+    fun `biometric quick unlock never falls back to admin when user is unenrolled or different`() {
+        val adminAcc = UserAccountEntity(
+            accountKey = "Admin",
+            displayName = "Admin",
+            role = "Admin",
+            encryptedPassword = "hash",
+            biometricEnabled = true
+        )
+        val penyimakUnenrolled = UserAccountEntity(
+            accountKey = "Ustadz_Amir_Penyimak",
+            displayName = "Ustadz Amir",
+            role = "Penyimak",
+            encryptedPassword = "hash",
+            biometricEnabled = false
+        )
+        val korektorEnrolled = UserAccountEntity(
+            accountKey = "Ustadz_Hasan_Korektor",
+            displayName = "Ustadz Hasan",
+            role = "Korektor",
+            encryptedPassword = "hash",
+            biometricEnabled = true
+        )
+        val accounts = listOf(adminAcc, penyimakUnenrolled, korektorEnrolled)
+
+        // Fresh device / never logged in -> must NOT fall back to Admin
+        assertEquals(null, BiometricSessionPolicy.findEnrolledAccount("", accounts))
+
+        // Logged in as Penyimak without biometric enabled -> must NOT fall back to Admin
+        assertEquals(null, BiometricSessionPolicy.findEnrolledAccount("Ustadz_Amir_Penyimak", accounts))
+
+        // Logged in as Korektor with biometric enabled -> unlocks ONLY Korektor
+        val resolved = BiometricSessionPolicy.findEnrolledAccount("Ustadz_Hasan_Korektor", accounts)
+        assertNotNull(resolved)
+        assertEquals("Ustadz_Hasan_Korektor", resolved!!.accountKey)
+        assertEquals("Korektor", resolved.role)
+    }
+
+    @Test
+    fun `finance analytics separates lunas vs tertunda and roundtrips json cleanly`() {
+        val transactions = listOf(
+            FinanceTransaction(
+                id = "tx1",
+                title = "Pendaftaran Ujian Gelombang 1",
+                type = "PEMASUKAN",
+                category = "Pendaftaran Ujian",
+                amount = 2_500_000L,
+                dateText = "20 Nov 2026",
+                personInCharge = "Bendahara",
+                status = "Lunas",
+                updatedAt = 200L
+            ),
+            FinanceTransaction(
+                id = "tx2",
+                title = "Bisyaroh Penguji",
+                type = "PENGELUARAN",
+                category = "Bisyaroh Penguji",
+                amount = 1_000_000L,
+                dateText = "22 Nov 2026",
+                personInCharge = "Panitia",
+                status = "Lunas",
+                updatedAt = 300L
+            ),
+            FinanceTransaction(
+                id = "tx3",
+                title = "Konsumsi Susulan",
+                type = "PENGELUARAN",
+                category = "Konsumsi Panitia",
+                amount = 400_000L,
+                dateText = "25 Nov 2026",
+                personInCharge = "Panitia",
+                status = "Tertunda",
+                updatedAt = 400L
+            ),
+            FinanceTransaction(
+                id = "tx4",
+                title = "Donasi Alumni (Janji)",
+                type = "PEMASUKAN",
+                category = "Infaq / Donasi",
+                amount = 500_000L,
+                dateText = "26 Nov 2026",
+                personInCharge = "Admin",
+                status = "Tertunda",
+                updatedAt = 100L
+            )
+        )
+
+        val summary = FinanceAnalyticsEngine.computeSummary(transactions)
+        assertEquals(2_500_000L, summary.totalIncome)
+        assertEquals(1_000_000L, summary.totalExpense)
+        assertEquals(1_500_000L, summary.balance)
+        assertEquals(500_000L, summary.pendingIncome)
+        assertEquals(400_000L, summary.pendingExpense)
+        assertEquals(4, summary.transactionCount)
+        assertEquals("Bisyaroh Penguji", summary.expenseByCategory.first().category)
+        assertEquals(100, summary.expenseByCategory.first().percent)
+
+        val formatted = FinanceAnalyticsEngine.formatRupiah(1_500_000L)
+        assertTrue(formatted.startsWith("Rp ") && formatted.contains("1.500.000"))
     }
 }

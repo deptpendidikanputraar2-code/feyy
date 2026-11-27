@@ -85,6 +85,15 @@ enum class AppThemePreset(
         previewPrimary = Color(0xFF7C3AED),
         previewBackground = Color(0xFFF8F5FF),
         previewAccent = Color(0xFF0EA5E9)
+    ),
+    LIQUID_GLASS(
+        id = "liquid_glass",
+        title = "Liquid Glass",
+        subtitle = "Premium • Kaca Cair & Efek Air",
+        isDark = true,
+        previewPrimary = Color(0xFF38E8FF),
+        previewBackground = Color(0xFF061523),
+        previewAccent = Color(0xFF81F4E1)
     );
 
     companion object {
@@ -100,7 +109,8 @@ data class PumpaktabSemanticColors(
     val gold: Color,
     val cardBorder: Color,
     val gradientStart: Color,
-    val gradientEnd: Color
+    val gradientEnd: Color,
+    val isGlass: Boolean = false
 )
 
 fun AppThemePreset.toColorScheme(): ColorScheme = when (this) {
@@ -274,11 +284,44 @@ fun AppThemePreset.toColorScheme(): ColorScheme = when (this) {
         error = Color(0xFFE11D48),
         onError = Color.White
     )
+
+    AppThemePreset.LIQUID_GLASS -> darkColorScheme(
+        primary = Color(0xFF38E8FF),
+        onPrimary = Color(0xFF022330),
+        primaryContainer = Color(0xFF0E3952),
+        onPrimaryContainer = Color(0xFFC8F7FF),
+        secondary = Color(0xFF81F4E1),
+        onSecondary = Color(0xFF022B26),
+        secondaryContainer = Color(0xFF103F48),
+        onSecondaryContainer = Color(0xFFD6FFF8),
+        tertiary = Color(0xFFFDE047),
+        onTertiary = Color(0xFF2B2200),
+        background = Color(0xFF051320),
+        onBackground = Color(0xFFEFF9FF),
+        surface = Color(0xFF0C2438),
+        onSurface = Color(0xFFF0FAFF),
+        surfaceVariant = Color(0xFF13344D),
+        onSurfaceVariant = Color(0xFF9ED0E8),
+        outline = Color(0xFF38BDF8),
+        error = Color(0xFFFB7185),
+        onError = Color(0xFF3B0613)
+    )
 }
 
 fun AppThemePreset.toSemanticColors(): PumpaktabSemanticColors {
-    return if (isDark) {
-        PumpaktabSemanticColors(
+    return when {
+        this == AppThemePreset.LIQUID_GLASS -> PumpaktabSemanticColors(
+            success = Color(0xFF34EAB9),
+            warning = Color(0xFFFDE047),
+            danger = Color(0xFFFB7185),
+            info = Color(0xFF38E8FF),
+            gold = Color(0xFF7DD3FC),
+            cardBorder = Color(0x667DE8FF),
+            gradientStart = Color(0xFF04111D),
+            gradientEnd = Color(0xFF0D3A58),
+            isGlass = true
+        )
+        isDark -> PumpaktabSemanticColors(
             success = Color(0xFF34D399),
             warning = Color(0xFFFBBF24),
             danger = Color(0xFFFB7185),
@@ -288,8 +331,7 @@ fun AppThemePreset.toSemanticColors(): PumpaktabSemanticColors {
             gradientStart = previewBackground,
             gradientEnd = previewPrimary.copy(alpha = 0.22f)
         )
-    } else {
-        PumpaktabSemanticColors(
+        else -> PumpaktabSemanticColors(
             success = Color(0xFF059669),
             warning = Color(0xFFD97706),
             danger = Color(0xFFE11D48),

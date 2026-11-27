@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScheduleItem
 import com.example.domain.ExaminerAssignment
+import com.example.domain.FinanceTransaction
 import com.example.domain.JuknisDocument
 import com.example.domain.OfficerAttendanceRecord
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +31,8 @@ data class RemoteAppData(
     val jadwalUjian: List<ExamScheduleItem> = emptyList(),
     val petugasUjian: List<ExaminerAssignment> = emptyList(),
     val absensiPetugas: List<OfficerAttendanceRecord> = emptyList(),
-    val juknisList: List<JuknisDocument> = emptyList()
+    val juknisList: List<JuknisDocument> = emptyList(),
+    val keuanganList: List<FinanceTransaction> = emptyList()
 )
 
 data class RemoteStudent(
@@ -485,6 +487,32 @@ object AppsScriptClient {
             }
         }
 
+        // Keuangan (optional)
+        val keuanganList = mutableListOf<FinanceTransaction>()
+        val keuanganArr = dataObj.optJSONArray("keuanganData")
+        if (keuanganArr != null) {
+            for (i in 0 until keuanganArr.length()) {
+                val obj = keuanganArr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").ifBlank { continue }
+                keuanganList.add(
+                    FinanceTransaction(
+                        id = id,
+                        title = obj.optString("title", ""),
+                        type = obj.optString("type", "PENGELUARAN"),
+                        category = obj.optString("category", "Operasional"),
+                        amount = obj.optLong("amount", 0L),
+                        dateText = obj.optString("dateText", ""),
+                        personInCharge = obj.optString("personInCharge", ""),
+                        notes = obj.optString("notes", ""),
+                        status = obj.optString("status", "Lunas"),
+                        receiptRef = obj.optString("receiptRef", ""),
+                        recordedBy = obj.optString("recordedBy", ""),
+                        updatedAt = obj.optLong("updatedAt", 0L)
+                    )
+                )
+            }
+        }
+
         return RemoteAppData(
             students = studentsList,
             scores = scoresMap,
@@ -498,7 +526,8 @@ object AppsScriptClient {
             jadwalUjian = jadwalList,
             petugasUjian = petugasList,
             absensiPetugas = absensiList,
-            juknisList = juknisList
+            juknisList = juknisList,
+            keuanganList = keuanganList
         )
     }
 }
