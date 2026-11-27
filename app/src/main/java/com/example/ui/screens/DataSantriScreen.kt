@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TableView
 import androidx.compose.material3.Button
@@ -46,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -54,9 +57,11 @@ import androidx.compose.ui.unit.dp
 import com.example.core.DataSantriPdfRow
 import com.example.core.PdfService
 import com.example.domain.CurriculumData
+import com.example.domain.DashboardAnalyticsEngine
 import com.example.domain.ExamScoreValue
 import com.example.domain.StudentItem
 import com.example.ui.components.PumpaktabCard
+import com.example.ui.components.StudentAchievementQrDialog
 import com.example.ui.theme.LocalPumpaktabColors
 import java.io.File
 
@@ -85,6 +90,8 @@ fun DataSantriScreen(
     var gender by remember { mutableStateOf("Semua (Pa/Pi)") }
     var selectedClass by remember { mutableStateOf("Semua Kelas") }
     var searchQuery by remember { mutableStateOf("") }
+    var showQrAchievementDialog by remember { mutableStateOf(false) }
+    var selectedDetailStudent by remember { mutableStateOf<StudentItem?>(null) }
 
     val availableClasses = remember(students, gender) {
         val gFiltered = when (gender) {
@@ -166,6 +173,20 @@ fun DataSantriScreen(
             }
     }
 
+    if (showQrAchievementDialog || selectedDetailStudent != null) {
+        StudentAchievementQrDialog(
+            students = students,
+            scoresMap = scoresMap,
+            checksMap = checksMap,
+            taftisyCurriculum = taftisyCurriculum,
+            initialStudent = selectedDetailStudent,
+            onDismiss = {
+                showQrAchievementDialog = false
+                selectedDetailStudent = null
+            }
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 110.dp),
@@ -173,11 +194,34 @@ fun DataSantriScreen(
     ) {
         item {
             PumpaktabCard(accentBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.TableView, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column {
-                        Text("Data Perolehan Santri", style = MaterialTheme.typography.titleLarge)
-                        Text("${displayList.size} santri ditampilkan", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.TableView, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text("Data Perolehan Santri", style = MaterialTheme.typography.titleLarge)
+                            Text("${displayList.size} santri ditampilkan", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            selectedDetailStudent = null
+                            showQrAchievementDialog = true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(48.dp).testTag("data_scan_qr_achievement")
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR Perolehan Santri", modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Scan QR", maxLines = 1)
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -271,10 +315,85 @@ fun DataSantriScreen(
 
                     OutlinedButton(
                         onClick = {
-                            val pdfRows = displayList.map {
-                                DataSantriPdfRow(it.student.name, it.student.classId, it.hafalan, it.bayan, it.predikat, it.missing)
+                            fun formatMuh(sc: ExamScoreValue?, fallbackGhoib: Boolean = false): String {
+                                val b = sc?.bayan?.trim()?.uppercase().orEmpty()
+                                val sVal = sc?.score?.trim().orEmpty()
+                                return when {
+                                    b == "G" -> "Ghoib"
+                                    sVal.isNotBlank() || b.isNotBlank() -> "${sVal.ifBlank { "-" }} (${b.ifBlank { "-" }})"
+                                    fallbackGhoib -> "Ghoib"
+                                    else -> "-"
+                                }
                             }
-                            onExportDataPdf(examPhase.uppercase(), gender, selectedClass, pdfRows) { file ->
+
+                            fun formatTaf(student: StudentItem, checks: Map<String, Boolean>, fallbackGhoib: Boolean = false): String {
+                                val curr = taftisyCurriculum[student.type].orEmpty()
+                                if (checks.isEmpty()) return if (fallbackGhoib) "Ghoib" else "-"
+                                val cnt = curr.count { checks[it] == true }
+                                return if (curr.isNotEmpty() && cnt == curr.size) "Tam" else "Naqish ($cnt/${curr.size})"
+                            }
+
+                            val pdfRows = displayList.map { row ->
+                                val st = row.student
+                                val curr = taftisyCurriculum[st.type].orEmpty()
+                                val praSc = scoresMap["pra"]?.get(st.id)
+                                val praChk = checksMap["pra"]?.get(st.id).orEmpty()
+                                val utamaSc = scoresMap["utama"]?.get(st.id)
+                                val utamaChk = checksMap["utama"]?.get(st.id).orEmpty()
+                                val remidiSc = scoresMap["remidi"]?.get(st.id)
+                                val remidiChk = checksMap["remidi"]?.get(st.id).orEmpty()
+
+                                val needRemMuh = DashboardAnalyticsEngine.isMuhafadzohRemidiParticipant(utamaSc?.bayan)
+                                val needRemTaf = DashboardAnalyticsEngine.isTaftisyRemidiParticipant(st, utamaChk, taftisyCurriculum)
+
+                                val remMuhLabel = when {
+                                    remidiSc != null && (remidiSc.score.isNotBlank() || remidiSc.bayan.isNotBlank()) -> formatMuh(remidiSc)
+                                    needRemMuh -> "Wajib"
+                                    else -> "-"
+                                }
+                                val mergedRemidiChecks = utamaChk.toMutableMap().apply {
+                                    remidiChk.forEach { (k, v) -> if (v) put(k, true) }
+                                }
+                                val remTafLabel = when {
+                                    remidiChk.isNotEmpty() -> formatTaf(st, mergedRemidiChecks)
+                                    needRemTaf -> "Wajib"
+                                    else -> "-"
+                                }
+
+                                val remainingMissing = curr.filter { mergedRemidiChecks[it] != true }
+                                val ketLabel = buildString {
+                                    if (row.predikat == "Naqish" && row.missing != "-") {
+                                        append(row.missing)
+                                    } else if (needRemTaf && remainingMissing.isNotEmpty() && mergedRemidiChecks.isNotEmpty()) {
+                                        append("Kurang: ${remainingMissing.joinToString(", ")}")
+                                    } else if (needRemMuh || needRemTaf) {
+                                        val tags = buildList {
+                                            if (needRemMuh) add("Muh")
+                                            if (needRemTaf) add("Taf")
+                                        }
+                                        append("Remidi: ${tags.joinToString("/")}")
+                                    } else {
+                                        append("Tuntas")
+                                    }
+                                }
+
+                                DataSantriPdfRow(
+                                    name = st.name,
+                                    classId = st.classId,
+                                    hafalan = row.hafalan,
+                                    bayan = row.bayan,
+                                    predikat = row.predikat,
+                                    missing = row.missing,
+                                    praMuhafadzoh = formatMuh(praSc),
+                                    praTaftisy = formatTaf(st, praChk),
+                                    utamaMuhafadzoh = formatMuh(utamaSc, fallbackGhoib = true),
+                                    utamaTaftisy = formatTaf(st, utamaChk, fallbackGhoib = true),
+                                    remidiMuhafadzoh = remMuhLabel,
+                                    remidiTaftisy = remTafLabel,
+                                    keterangan = ketLabel
+                                )
+                            }
+                            onExportDataPdf("PRA, UTAMA & REMIDI", gender, selectedClass, pdfRows) { file ->
                                 PdfService.sharePdfFile(context, file, "Unduh / Bagikan Data Santri PDF")
                             }
                         },
@@ -323,7 +442,11 @@ fun DataSantriScreen(
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, semantic.cardBorder),
-                    tonalElevation = 1.dp
+                    tonalElevation = 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { selectedDetailStudent = row.student }
                 ) {
                     Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

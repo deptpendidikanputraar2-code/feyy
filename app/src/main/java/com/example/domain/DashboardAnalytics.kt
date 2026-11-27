@@ -111,7 +111,7 @@ object DashboardAnalyticsEngine {
     }
 
     fun isMuhafadzohRemidiParticipant(bayan: String?): Boolean {
-        return bayan?.trim()?.equals("R", ignoreCase = true) == true
+        return !isMuhafadzohPassed(bayan)
     }
 
     fun isTaftisyPassed(
@@ -130,7 +130,8 @@ object DashboardAnalyticsEngine {
         taftisyCurriculum: Map<String, List<String>> = CurriculumData.CURRICULUM
     ): Boolean {
         val curr = taftisyCurriculum[student.type].orEmpty()
-        if (curr.isEmpty() || checks.isEmpty()) return false
+        if (curr.isEmpty()) return false
+        if (checks.isEmpty()) return true
         return curr.count { checks[it] == true } < curr.size
     }
 

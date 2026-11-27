@@ -79,7 +79,7 @@ class DashboardAnalyticsTest {
     }
 
     @Test
-    fun `remidi filter and combined evaluation include only rodi and naqish participants`() {
+    fun `remidi filter and combined evaluation include rodi naqish and ghoib participants`() {
         val students = listOf(
             StudentItem("1", "Ahmad", "1A", "1", "Putra"),
             StudentItem("2", "Budi", "1B", "1", "Putra"),
@@ -89,13 +89,14 @@ class DashboardAnalyticsTest {
         val scores = mapOf(
             "utama" to mapOf(
                 "1" to ExamScoreValue("95", "J"), // Lulus Utama
-                "2" to ExamScoreValue("60", "R"), // Peserta Remidi -> Lulus
-                "3" to ExamScoreValue("55", "R"), // Peserta Remidi -> Masih R
-                "4" to ExamScoreValue("", "G")    // Ghoib -> Bukan peserta remidi
+                "2" to ExamScoreValue("60", "R"), // Rodi' -> Peserta Remidi -> Lulus
+                "3" to ExamScoreValue("55", "R"), // Rodi' -> Peserta Remidi -> Masih R
+                "4" to ExamScoreValue("", "G")    // Ghoib -> Peserta Remidi -> Lulus
             ),
             "remidi" to mapOf(
                 "2" to ExamScoreValue("90", "J"),
-                "3" to ExamScoreValue("65", "R")
+                "3" to ExamScoreValue("65", "R"),
+                "4" to ExamScoreValue("85", "M")
             )
         )
 
@@ -108,10 +109,11 @@ class DashboardAnalyticsTest {
             classFilter = "Semua Kelas",
             remidiFilter = RemidiDashboardFilter.KHUSUS_REMIDI
         )
-        assertEquals(2, remidiOnly.totalStudents)
+        assertEquals(3, remidiOnly.totalStudents)
         assertEquals(1, remidiOnly.jayyid)
+        assertEquals(1, remidiOnly.mutawasit)
         assertEquals(1, remidiOnly.rodi)
-        assertEquals(50, remidiOnly.successRate)
+        assertEquals(66, remidiOnly.successRate)
 
         val combined = DashboardAnalyticsEngine.compute(
             students = students,
@@ -124,13 +126,14 @@ class DashboardAnalyticsTest {
         )
         assertEquals(4, combined.totalStudents)
         assertEquals(2, combined.jayyid)
-        assertEquals(50, combined.successRate)
+        assertEquals(1, combined.mutawasit)
+        assertEquals(75, combined.successRate)
         assertEquals(1, combined.remidiEvaluation.passedUtamaCount)
-        assertEquals(2, combined.remidiEvaluation.needRemidiCount)
-        assertEquals(1, combined.remidiEvaluation.passedViaRemidiCount)
+        assertEquals(3, combined.remidiEvaluation.needRemidiCount)
+        assertEquals(2, combined.remidiEvaluation.passedViaRemidiCount)
         assertEquals(1, combined.remidiEvaluation.stillFailingAfterRemidiCount)
 
-        // Taftisy: Naqish qualifies for Remidi; Ghoib (empty checks) does NOT
+        // Taftisy: Both Naqish AND Ghoib (empty checks) qualify for Remidi
         val curr1 = CurriculumData.CURRICULUM["1"].orEmpty()
         val tamChecks = curr1.associateWith { true }
         val naqishChecks = curr1.mapIndexed { idx, k -> k to (idx < curr1.size - 1) }.toMap()
@@ -139,10 +142,11 @@ class DashboardAnalyticsTest {
             "utama" to mapOf(
                 "1" to tamChecks,
                 "2" to naqishChecks
-                // "3" & "4" Ghoib (empty)
+                // "3" & "4" Ghoib (empty) -> also Remidi participants
             ),
             "remidi" to mapOf(
-                "2" to mapOf(missingBook to true)
+                "2" to mapOf(missingBook to true),
+                "3" to tamChecks
             )
         )
 
@@ -155,11 +159,11 @@ class DashboardAnalyticsTest {
             classFilter = "Semua Kelas",
             remidiFilter = RemidiDashboardFilter.KHUSUS_REMIDI
         )
-        assertEquals(1, taftisyRemidi.totalStudents)
+        assertEquals(3, taftisyRemidi.totalStudents)
         assertEquals(1, taftisyRemidi.remidiEvaluation.passedUtamaCount)
-        assertEquals(1, taftisyRemidi.remidiEvaluation.needRemidiCount)
-        assertEquals(1, taftisyRemidi.remidiEvaluation.passedViaRemidiCount)
-        assertEquals(0, taftisyRemidi.remidiEvaluation.stillFailingAfterRemidiCount)
+        assertEquals(3, taftisyRemidi.remidiEvaluation.needRemidiCount)
+        assertEquals(2, taftisyRemidi.remidiEvaluation.passedViaRemidiCount)
+        assertEquals(1, taftisyRemidi.remidiEvaluation.stillFailingAfterRemidiCount)
     }
 
     @Test

@@ -101,7 +101,7 @@ fun PenilaianScreen(
     var onlyNeedRemidi by remember { mutableStateOf(true) }
     var activePopupIndex by remember { mutableStateOf<Int?>(null) }
 
-    val isUtamaGroup = selectedExam.phase == "utama"
+    val useReguFilter = selectedExam == ExamKind.UTAMA_MUHAFADZOH
     val isRemidi = selectedExam.isRemidi
     val isTaftisy = !selectedExam.isMuhafadzoh
     val phase = selectedExam.phase
@@ -127,8 +127,8 @@ fun PenilaianScreen(
     val availableClasses = remember(remidiScopeStudents) {
         listOf("Semua Kelas") + remidiScopeStudents.map { it.classId }.distinct().sorted()
     }
-    LaunchedEffect(isUtamaGroup, availableClasses) {
-        if (!isUtamaGroup && !availableClasses.contains(selectedClass)) {
+    LaunchedEffect(useReguFilter, availableClasses) {
+        if (!useReguFilter && !availableClasses.contains(selectedClass)) {
             selectedClass = availableClasses.firstOrNull().orEmpty()
         }
     }
@@ -143,15 +143,15 @@ fun PenilaianScreen(
     val availableRegus = remember(totalRegu) {
         (1..totalRegu).map { "Regu $it" }
     }
-    LaunchedEffect(isUtamaGroup, availableRegus) {
-        if (isUtamaGroup && !availableRegus.contains(selectedRegu)) {
+    LaunchedEffect(useReguFilter, availableRegus) {
+        if (useReguFilter && !availableRegus.contains(selectedRegu)) {
             selectedRegu = availableRegus.firstOrNull() ?: "Regu 1"
         }
     }
 
-    val displayStudents = remember(genderStudents, remidiScopeStudents, isUtamaGroup, isRemidi, selectedRegu, selectedClass, studentLimit) {
+    val displayStudents = remember(genderStudents, remidiScopeStudents, useReguFilter, isRemidi, selectedRegu, selectedClass, studentLimit) {
         when {
-            isUtamaGroup -> {
+            useReguFilter -> {
                 val reguIdx = selectedRegu.removePrefix("Regu ").toIntOrNull()?.minus(1)?.coerceAtLeast(0) ?: 0
                 val start = reguIdx * studentLimit
                 if (start < genderStudents.size) {
@@ -165,7 +165,7 @@ fun PenilaianScreen(
                 else remidiScopeStudents.filter { it.classId == selectedClass }
             }
             else -> {
-                if (selectedClass == "Semua Kelas") genderStudents
+                if (selectedClass.isBlank() || selectedClass == "Semua Kelas") genderStudents
                 else genderStudents.filter { it.classId == selectedClass }
             }
         }
@@ -240,8 +240,8 @@ fun PenilaianScreen(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 var groupExpanded by remember { mutableStateOf(false) }
-                val groupOptions = if (isUtamaGroup) availableRegus else availableClasses
-                val currentGroup = if (isUtamaGroup) selectedRegu else selectedClass.ifBlank { "Semua Kelas" }
+                val groupOptions = if (useReguFilter) availableRegus else availableClasses
+                val currentGroup = if (useReguFilter) selectedRegu else selectedClass.ifBlank { "Semua Kelas" }
                 ExposedDropdownMenuBox(
                     expanded = groupExpanded,
                     onExpandedChange = { groupExpanded = !groupExpanded }
@@ -250,7 +250,7 @@ fun PenilaianScreen(
                         value = currentGroup,
                         onValueChange = {},
                         readOnly = true,
-                        label = { Text(if (isUtamaGroup) "Pilih Regu ($studentLimit santri/regu)" else "Filter Kelas") },
+                        label = { Text(if (useReguFilter) "Pilih Regu ($studentLimit santri/regu)" else "Filter Kelas") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = groupExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -266,7 +266,7 @@ fun PenilaianScreen(
                             DropdownMenuItem(
                                 text = { Text(opt) },
                                 onClick = {
-                                    if (isUtamaGroup) selectedRegu = opt else selectedClass = opt
+                                    if (useReguFilter) selectedRegu = opt else selectedClass = opt
                                     groupExpanded = false
                                 }
                             )
@@ -342,7 +342,7 @@ fun PenilaianScreen(
                 OutlinedButton(
                     onClick = {
                         val title = "Blangko ${selectedExam.label}"
-                        val sub = "Gender: $gender • Semester $semester • ${if (isUtamaGroup) selectedRegu else selectedClass.ifBlank { "Semua Kelas" }}"
+                        val sub = "Gender: $gender • Semester $semester • ${if (useReguFilter) selectedRegu else selectedClass.ifBlank { "Semua Kelas" }}"
                         onExportBlangko(title, sub, displayStudents, isTaftisy, phase) { file ->
                             PdfService.sharePdfFile(context, file, "Bagikan Blangko F4 PDF")
                         }
@@ -363,7 +363,7 @@ fun PenilaianScreen(
                 PumpaktabCard {
                     Text(
                         text = if (isRemidi && onlyNeedRemidi && genderStudents.isNotEmpty()) {
-                            "Tidak ada peserta remidi pada filter ini. Peserta remidi hanya santri berpredikat Rodi' (R) atau Naqish pada ujian Utama."
+                            "Tidak ada peserta remidi pada filter ini. Peserta remidi adalah santri berpredikat Rodi' (R), Naqish, atau Ghoib pada ujian Utama."
                         } else {
                             "Belum ada daftar santri untuk kategori ini. Tekan tombol sinkronisasi untuk memuat data dari Google Sheet."
                         },

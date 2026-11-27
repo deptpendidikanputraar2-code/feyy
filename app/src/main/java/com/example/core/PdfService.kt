@@ -757,9 +757,10 @@ object PdfService {
         blangkoLogoPath: String? = null
     ): File {
         val doc = PdfDocument()
-        val pageWidth = 612
-        val pageHeight = 792
-        val rowsPerPage = 24
+        // A4 Landscape (842 x 595 pt) so Pra, Utama, and Remidi columns fit crisply
+        val pageWidth = 842
+        val pageHeight = 595
+        val rowsPerPage = 20
         val chunks = rows.chunked(rowsPerPage).ifEmpty { listOf(emptyList()) }
 
         val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -770,28 +771,55 @@ object PdfService {
         }
         val smallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.DKGRAY
-            textSize = 9.5f
+            textSize = 8.5f
         }
         val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            textSize = 9f
+            textSize = 8.2f
         }
         val boldCellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            textSize = 9f
+            textSize = 8.2f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val groupHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 8.4f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
         }
         val borderPaint = Paint().apply {
             color = Color.BLACK
             style = Paint.Style.STROKE
-            strokeWidth = 0.8f
+            strokeWidth = 0.75f
         }
-        val headerBg = Paint().apply {
+        val groupBgDark = Paint().apply {
+            color = Color.parseColor("#0F172A")
+            style = Paint.Style.FILL
+        }
+        val groupBgPra = Paint().apply {
+            color = Color.parseColor("#0369A1")
+            style = Paint.Style.FILL
+        }
+        val groupBgUtama = Paint().apply {
+            color = Color.parseColor("#0B4F3A")
+            style = Paint.Style.FILL
+        }
+        val groupBgRemidi = Paint().apply {
+            color = Color.parseColor("#B45309")
+            style = Paint.Style.FILL
+        }
+        val subHeaderBg = Paint().apply {
             color = Color.parseColor("#E2E8F0")
+            style = Paint.Style.FILL
+        }
+        val zebraBg = Paint().apply {
+            color = Color.parseColor("#F8FAFC")
             style = Paint.Style.FILL
         }
 
         val kopLogo = loadLogoBitmap(context, blangkoLogoPath)
+        val genDate = SimpleDateFormat("dd MMM yyyy HH:mm", Locale("id", "ID")).format(Date())
 
         chunks.forEachIndexed { pageIdx, pageRows ->
             val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIdx + 1).create())
@@ -799,39 +827,92 @@ object PdfService {
             canvas.drawColor(Color.WHITE)
 
             if (kopLogo != null) {
-                canvas.drawBitmap(kopLogo, null, RectF(32f, 20f, 64f, 52f), null)
+                canvas.drawBitmap(kopLogo, null, RectF(24f, 16f, 56f, 48f), null)
             }
-            canvas.drawText("LAPORAN DATA PEROLEHAN UJIAN PUMPAKTAB", pageWidth / 2f + 12f, 38f, headerPaint)
-            canvas.drawText("Fase: $phaseLabel  |  Gender: $gender  |  Kelas: $classFilter  |  Hal ${pageIdx + 1}/${chunks.size}", 32f, 60f, smallPaint)
+            canvas.drawText("LAPORAN DATA PEROLEHAN SANTRI PUMPAKTAB (PRA, UTAMA & REMIDI)", pageWidth / 2f + 10f, 32f, headerPaint)
+            canvas.drawText(
+                "Cakupan: $phaseLabel  |  Gender: $gender  |  Kelas: $classFilter  |  Total: ${rows.size} Santri  |  Dicetak: $genDate  |  Hal ${pageIdx + 1}/${chunks.size}",
+                24f,
+                54f,
+                smallPaint
+            )
 
-            var y = 74f
-            val colX = floatArrayOf(32f, 58f, 228f, 282f, 360f, 412f, 472f, 580f)
-            val rowH = 24f
+            // Columns:
+            // 0: NO (24..48)
+            // 1: NAMA SANTRI (48..184)
+            // 2: KLS (184..220)
+            // 3: PRA MUH (220..294)
+            // 4: PRA TAF (294..366)
+            // 5: UTAMA MUH (366..440)
+            // 6: UTAMA TAF (440..512)
+            // 7: REMIDI MUH (512..586)
+            // 8: REMIDI TAF (586..658)
+            // 9: KET / KURANG KITAB (658..818)
+            val colX = floatArrayOf(24f, 48f, 184f, 220f, 294f, 366f, 440f, 512f, 586f, 658f, 818f)
+            var y = 64f
+            val groupH = 18f
+            val subH = 18f
+            val rowH = 22f
 
-            canvas.drawRect(colX.first(), y, colX.last(), y + rowH, headerBg)
-            canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
-            val titles = listOf("NO", "NAMA SANTRI", "KLS", "HAFALAN", "BAYAN", "TAFTISY", "KET. NAQISH")
+            // Group Header Row
+            canvas.drawRect(colX[0], y, colX[3], y + groupH, groupBgDark)
+            canvas.drawRect(colX[3], y, colX[5], y + groupH, groupBgPra)
+            canvas.drawRect(colX[5], y, colX[7], y + groupH, groupBgUtama)
+            canvas.drawRect(colX[7], y, colX[9], y + groupH, groupBgRemidi)
+            canvas.drawRect(colX[9], y, colX[10], y + groupH, groupBgDark)
+            canvas.drawRect(colX.first(), y, colX.last(), y + groupH, borderPaint)
+            canvas.drawLine(colX[3], y, colX[3], y + groupH, borderPaint)
+            canvas.drawLine(colX[5], y, colX[5], y + groupH, borderPaint)
+            canvas.drawLine(colX[7], y, colX[7], y + groupH, borderPaint)
+            canvas.drawLine(colX[9], y, colX[9], y + groupH, borderPaint)
+
+            canvas.drawText("IDENTITAS SANTRI", (colX[0] + colX[3]) / 2f, y + 12.5f, groupHeaderPaint)
+            canvas.drawText("FASE PRA", (colX[3] + colX[5]) / 2f, y + 12.5f, groupHeaderPaint)
+            canvas.drawText("FASE UTAMA", (colX[5] + colX[7]) / 2f, y + 12.5f, groupHeaderPaint)
+            canvas.drawText("REMIDI", (colX[7] + colX[9]) / 2f, y + 12.5f, groupHeaderPaint)
+            canvas.drawText("KETERANGAN", (colX[9] + colX[10]) / 2f, y + 12.5f, groupHeaderPaint)
+            y += groupH
+
+            // Sub Header Row
+            canvas.drawRect(colX.first(), y, colX.last(), y + subH, subHeaderBg)
+            canvas.drawRect(colX.first(), y, colX.last(), y + subH, borderPaint)
+            val titles = listOf("NO", "NAMA SANTRI", "KLS", "MUHAFADZOH", "TAFTISY", "MUHAFADZOH", "TAFTISY", "MUHAFADZOH", "TAFTISY", "KURANG KITAB / STATUS")
             titles.forEachIndexed { idx, t ->
-                canvas.drawText(t, colX[idx] + 4f, y + 16f, boldCellPaint)
-                if (idx > 0) canvas.drawLine(colX[idx], y, colX[idx], y + rowH, borderPaint)
+                canvas.drawText(t, colX[idx] + 3f, y + 12.5f, boldCellPaint)
+                if (idx > 0) canvas.drawLine(colX[idx], y, colX[idx], y + subH, borderPaint)
             }
-            y += rowH
+            y += subH
 
+            // Data Rows
             pageRows.forEachIndexed { idx, r ->
                 val globalNo = pageIdx * rowsPerPage + idx + 1
+                if (idx % 2 == 1) {
+                    canvas.drawRect(colX.first(), y, colX.last(), y + rowH, zebraBg)
+                }
                 canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
                 for (c in 1 until colX.size - 1) {
                     canvas.drawLine(colX[c], y, colX[c], y + rowH, borderPaint)
                 }
-                canvas.drawText(globalNo.toString(), colX[0] + 5f, y + 15f, cellPaint)
-                canvas.drawText(r.name.take(26), colX[1] + 4f, y + 15f, boldCellPaint)
-                canvas.drawText(r.classId, colX[2] + 5f, y + 15f, cellPaint)
-                canvas.drawText(r.hafalan.take(12), colX[3] + 4f, y + 15f, cellPaint)
-                canvas.drawText(r.bayan.take(8), colX[4] + 5f, y + 15f, boldCellPaint)
-                canvas.drawText(r.predikat.take(9), colX[5] + 5f, y + 15f, boldCellPaint)
-                canvas.drawText(r.missing.take(18), colX[6] + 4f, y + 15f, smallPaint)
+                val baseline = y + 14f
+                canvas.drawText(globalNo.toString(), colX[0] + 4f, baseline, cellPaint)
+                canvas.drawText(r.name.take(25), colX[1] + 3f, baseline, boldCellPaint)
+                canvas.drawText(r.classId.take(6), colX[2] + 4f, baseline, cellPaint)
+                canvas.drawText(r.praMuhafadzoh.take(14), colX[3] + 3f, baseline, cellPaint)
+                canvas.drawText(r.praTaftisy.take(13), colX[4] + 3f, baseline, cellPaint)
+                canvas.drawText(r.utamaMuhafadzoh.take(14), colX[5] + 3f, baseline, boldCellPaint)
+                canvas.drawText(r.utamaTaftisy.take(13), colX[6] + 3f, baseline, boldCellPaint)
+                canvas.drawText(r.remidiMuhafadzoh.take(14), colX[7] + 3f, baseline, cellPaint)
+                canvas.drawText(r.remidiTaftisy.take(13), colX[8] + 3f, baseline, cellPaint)
+                canvas.drawText(r.keterangan.ifBlank { r.missing }.take(31), colX[9] + 3f, baseline, smallPaint)
                 y += rowH
             }
+
+            canvas.drawText(
+                "Catatan: Peserta Remidi mencakup santri Rodi' (R), Naqish, dan Ghoib pada Ujian Utama (Muhafadzoh & Taftisy).",
+                24f,
+                pageHeight - 20f,
+                smallPaint
+            )
 
             doc.finishPage(page)
         }
@@ -1706,5 +1787,12 @@ data class DataSantriPdfRow(
     val hafalan: String,
     val bayan: String,
     val predikat: String,
-    val missing: String
+    val missing: String,
+    val praMuhafadzoh: String = "-",
+    val praTaftisy: String = "-",
+    val utamaMuhafadzoh: String = if (bayan == "Ghoib") "Ghoib" else "$hafalan ($bayan)",
+    val utamaTaftisy: String = predikat,
+    val remidiMuhafadzoh: String = "-",
+    val remidiTaftisy: String = "-",
+    val keterangan: String = missing
 )

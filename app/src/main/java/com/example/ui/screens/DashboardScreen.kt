@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
@@ -48,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -77,6 +79,7 @@ import com.example.domain.RemidiDashboardFilter
 import com.example.domain.RemidiEvaluationSummary
 import com.example.domain.StudentItem
 import com.example.ui.components.PumpaktabCard
+import com.example.ui.components.StudentAchievementQrDialog
 import com.example.ui.theme.LocalPumpaktabColors
 import java.util.Locale
 
@@ -97,6 +100,7 @@ fun DashboardScreen(
     var selectedSemester by remember { mutableStateOf("1") }
     var selectedClass by remember { mutableStateOf("Semua Kelas") }
     var isRadarExpanded by remember { mutableStateOf(false) }
+    var showQrAchievementScanner by remember { mutableStateOf(false) }
 
     val availableClasses = remember(students, selectedGender) {
         val gFiltered = when (selectedGender) {
@@ -120,6 +124,16 @@ fun DashboardScreen(
         )
     }
 
+    if (showQrAchievementScanner) {
+        StudentAchievementQrDialog(
+            students = students,
+            scoresMap = scoresMap,
+            checksMap = checksMap,
+            taftisyCurriculum = taftisyCurriculum,
+            onDismiss = { showQrAchievementScanner = false }
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 110.dp),
@@ -128,15 +142,35 @@ fun DashboardScreen(
         // 1. Filters & Overall Performance Ring
         item {
             PumpaktabCard(accentBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Icon(Icons.Default.Analytics, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column {
-                        Text("Dasbor Analitik Performa", style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            "${analytics.totalStudents} Santri • Semester $selectedSemester",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Analytics, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text("Dasbor Analitik Performa", style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                "${analytics.totalStudents} Santri • Semester $selectedSemester",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { showQrAchievementScanner = true },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.height(44.dp).testTag("dash_scan_qr_achievement")
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR Perolehan Santri", modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("QR Santri", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
                 Spacer(modifier = Modifier.height(12.dp))
@@ -702,7 +736,7 @@ private fun RemidiEvaluationCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Evaluasi $examLabel & Remidi", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(
-                    "Filter: ${activeRemidiFilter.label} • Peserta remidi: santri R (Rodi') & Naqish",
+                    "Filter: ${activeRemidiFilter.label} • Peserta remidi: santri Rodi' (R), Naqish & Ghoib",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
