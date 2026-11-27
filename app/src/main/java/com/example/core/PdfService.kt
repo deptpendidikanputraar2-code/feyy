@@ -1143,12 +1143,12 @@ object PdfService {
             )
 
             var y = 72f
-            val colX = floatArrayOf(30f, 54f, 200f, 278f, 320f, 362f, 404f, 446f, 496f, 582f)
+            val colX = floatArrayOf(26f, 48f, 174f, 232f, 266f, 298f, 328f, 358f, 388f, 424f, 496f, 586f)
             val rowH = 24f
 
             canvas.drawRect(colX.first(), y, colX.last(), y + rowH, headerBg)
             canvas.drawRect(colX.first(), y, colX.last(), y + rowH, borderPaint)
-            val titles = listOf("NO", "NAMA PETUGAS", "PERAN", "HDR", "IZN", "SKT", "ALP", "BADAL", "PERSEN")
+            val titles = listOf("NO", "NAMA PETUGAS", "PERAN", "HDR", "TLT", "IZN", "SKT", "ALP", "BDL", "JAM SCAN", "PERSEN")
             titles.forEachIndexed { idx, t ->
                 canvas.drawText(t, colX[idx] + 3f, y + 16f, boldCellPaint)
                 if (idx > 0) canvas.drawLine(colX[idx], y, colX[idx], y + rowH, borderPaint)
@@ -1161,15 +1161,21 @@ object PdfService {
                 for (c in 1 until colX.size - 1) {
                     canvas.drawLine(colX[c], y, colX[c], y + rowH, borderPaint)
                 }
+                val jamLabel = buildString {
+                    append(r.lastScanTime.ifBlank { "-" })
+                    if (r.totalLateMinutes > 0) append(" (+${r.totalLateMinutes}m)")
+                }
                 canvas.drawText(globalNo.toString(), colX[0] + 4f, y + 15f, cellPaint)
-                canvas.drawText(r.officerName.take(22), colX[1] + 4f, y + 15f, boldCellPaint)
-                canvas.drawText(r.dutyRoles.joinToString("/").take(12), colX[2] + 3f, y + 15f, smallPaint)
-                canvas.drawText(r.hadirCount.toString(), colX[3] + 10f, y + 15f, boldCellPaint)
-                canvas.drawText(r.izinCount.toString(), colX[4] + 10f, y + 15f, cellPaint)
-                canvas.drawText(r.sakitCount.toString(), colX[5] + 10f, y + 15f, cellPaint)
-                canvas.drawText(r.alphaCount.toString(), colX[6] + 10f, y + 15f, cellPaint)
-                canvas.drawText("${r.servedAsBadalCount}x", colX[7] + 10f, y + 15f, cellPaint)
-                canvas.drawText("${r.attendanceRatePercent}% (${r.totalSessions})", colX[8] + 4f, y + 15f, boldCellPaint)
+                canvas.drawText(r.officerName.take(19), colX[1] + 3f, y + 15f, boldCellPaint)
+                canvas.drawText(r.dutyRoles.joinToString("/").take(9), colX[2] + 3f, y + 15f, smallPaint)
+                canvas.drawText(r.hadirCount.toString(), colX[3] + 8f, y + 15f, boldCellPaint)
+                canvas.drawText(r.telatCount.toString(), colX[4] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.izinCount.toString(), colX[5] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.sakitCount.toString(), colX[6] + 8f, y + 15f, cellPaint)
+                canvas.drawText(r.alphaCount.toString(), colX[7] + 8f, y + 15f, cellPaint)
+                canvas.drawText("${r.servedAsBadalCount}x", colX[8] + 6f, y + 15f, cellPaint)
+                canvas.drawText(jamLabel.take(12), colX[9] + 3f, y + 15f, smallPaint)
+                canvas.drawText("${r.attendanceRatePercent}% (${r.totalSessions})", colX[10] + 4f, y + 15f, boldCellPaint)
                 y += rowH
             }
 
@@ -1507,7 +1513,7 @@ object PdfService {
             }
             canvas.drawText("KARTU BARCODE ABSENSI CEPAT SANTRI", pageWidth / 2f + 10f, 30f, titlePaint)
             canvas.drawText(
-                "Jezerkan di meja untuk Scan Massal Multi-Kartu sekaligus • Hal ${pageIdx + 1}/${chunks.size}",
+                "Jejerkan di meja untuk Scan Massal Multi-Kartu sekaligus • Hal ${pageIdx + 1}/${chunks.size}",
                 pageWidth / 2f + 10f,
                 44f,
                 subPaint
@@ -1635,14 +1641,14 @@ object PdfService {
                 subPaint
             )
 
-            val colX = floatArrayOf(32f, 56f, 224f, 286f, 330f, 372f, 412f, 452f, 496f, 563f)
+            val colX = floatArrayOf(26f, 48f, 184f, 232f, 266f, 298f, 330f, 362f, 394f, 466f, 518f, 569f)
             var y = 72f
             val rowH = 24f
 
             canvas.drawRect(colX.first(), y, colX.last(), y + rowH, headerBg)
-            val headers = listOf("NO", "NAMA SANTRI", "KELAS", "HDR", "TLT", "IZN", "SKT", "ALP", "%")
+            val headers = listOf("NO", "NAMA SANTRI", "KLS", "HDR", "TLT", "IZN", "SKT", "ALP", "JAM SCAN", "TLT(M)", "%")
             headers.forEachIndexed { idx, h ->
-                canvas.drawText(h, colX[idx] + 4f, y + 16f, headerText)
+                canvas.drawText(h, colX[idx] + 3f, y + 16f, headerText)
             }
             y += rowH
 
@@ -1652,15 +1658,23 @@ object PdfService {
                 for (c in 1 until colX.size - 1) {
                     canvas.drawLine(colX[c], y, colX[c], y + rowH, borderPaint)
                 }
-                canvas.drawText(no.toString(), colX[0] + 5f, y + 15f, cellPaint)
-                canvas.drawText(r.studentName.take(26), colX[1] + 4f, y + 15f, cellPaint)
-                canvas.drawText(r.classId.take(9), colX[2] + 4f, y + 15f, cellPaint)
+                val scanTimeDisplay = when {
+                    r.lastScanTime.isBlank() -> "-"
+                    r.avgScanTime.isNotBlank() && r.totalSessions > 1 -> "${r.lastScanTime} (${r.avgScanTime})"
+                    else -> r.lastScanTime
+                }
+                val lateMinDisplay = if (r.totalLateMinutes > 0) "${r.totalLateMinutes}m" else "-"
+                canvas.drawText(no.toString(), colX[0] + 4f, y + 15f, cellPaint)
+                canvas.drawText(r.studentName.take(21), colX[1] + 3f, y + 15f, cellPaint)
+                canvas.drawText(r.classId.take(7), colX[2] + 3f, y + 15f, cellPaint)
                 canvas.drawText(r.hadirCount.toString(), colX[3] + 8f, y + 15f, cellPaint)
                 canvas.drawText(r.telatCount.toString(), colX[4] + 8f, y + 15f, cellPaint)
                 canvas.drawText(r.izinCount.toString(), colX[5] + 8f, y + 15f, cellPaint)
                 canvas.drawText(r.sakitCount.toString(), colX[6] + 8f, y + 15f, cellPaint)
                 canvas.drawText(r.alphaCount.toString(), colX[7] + 8f, y + 15f, cellPaint)
-                canvas.drawText("${r.attendanceRatePercent}%", colX[8] + 8f, y + 15f, cellPaint)
+                canvas.drawText(scanTimeDisplay.take(13), colX[8] + 3f, y + 15f, cellPaint)
+                canvas.drawText(lateMinDisplay, colX[9] + 6f, y + 15f, cellPaint)
+                canvas.drawText("${r.attendanceRatePercent}%", colX[10] + 6f, y + 15f, cellPaint)
                 y += rowH
             }
 

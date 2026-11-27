@@ -35,6 +35,12 @@ data class ExaminerAssignment(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+data class AttendanceTimePolicy(
+    val autoDetectLate: Boolean = true,
+    val studentLateCutoff: String = "07:30",
+    val officerLateCutoff: String = "07:15"
+)
+
 data class OfficerAttendanceRecord(
     val id: String,
     val assignmentId: String,
@@ -45,9 +51,11 @@ data class OfficerAttendanceRecord(
     val sessionDate: String,
     val dayName: String,
     val timeRange: String,
-    val status: String, // "Hadir", "Izin", "Sakit", "Alpha", "Badal"
+    val status: String, // "Hadir", "Telat", "Izin", "Sakit", "Alpha", "Badal"
     val substituteName: String = "",
     val notes: String = "",
+    val scanTimeText: String = "",
+    val lateMinutes: Int = 0,
     val recordedBy: String = "",
     val recordedAt: Long = System.currentTimeMillis()
 )
@@ -57,13 +65,17 @@ data class OfficerAttendanceRecap(
     val dutyRoles: List<String>,
     val assignedClasses: List<String>,
     val hadirCount: Int,
+    val telatCount: Int = 0,
     val izinCount: Int,
     val sakitCount: Int,
     val alphaCount: Int,
     val replacedByBadalCount: Int,
     val servedAsBadalCount: Int,
     val totalSessions: Int,
-    val attendanceRatePercent: Int
+    val attendanceRatePercent: Int,
+    val lastScanTime: String = "",
+    val avgScanTime: String = "",
+    val totalLateMinutes: Int = 0
 )
 
 data class StudentAttendanceRecord(
@@ -76,6 +88,8 @@ data class StudentAttendanceRecord(
     val phase: String, // "harian", "pra", "utama", "remidi"
     val status: String, // "Hadir", "Telat", "Izin", "Sakit", "Alpha"
     val notes: String = "",
+    val scanTimeText: String = "",
+    val lateMinutes: Int = 0,
     val recordedBy: String = "",
     val recordedAt: Long = System.currentTimeMillis()
 )
@@ -91,7 +105,10 @@ data class StudentAttendanceRecap(
     val sakitCount: Int,
     val alphaCount: Int,
     val totalSessions: Int,
-    val attendanceRatePercent: Int
+    val attendanceRatePercent: Int,
+    val lastScanTime: String = "",
+    val avgScanTime: String = "",
+    val totalLateMinutes: Int = 0
 )
 
 data class JuknisDocument(
@@ -110,6 +127,89 @@ data class JuknisDocument(
 )
 
 object OperationalAnalyticsEngine {
+
+    fun normalizeCutoffTime(raw: String, fallback: String = "07:30"): String {
+        val parts = raw.trim().split(":")
+        val h = parts.getOrNull(0)?.trim()?.toIntOrNull()
+        val m = parts.getOrNull(1)?.trim()?.toIntOrNull()
+        if (h == null || m == null) return fallback
+        val safeH = h.coerceIn(0, 23)
+        val safeM = m.coerceIn(0, 59)
+        return "%02d:%02d".format(safeH, safeM)
+    }
+
+    fun parseTimeToMinutesOfDay(timeText: String): Int? {
+        val clean = timeText.trim()
+        if (clean.isBlank()) return null
+        val match = Regex("(\\d{1,2}):(\\d{2})").find(clean) ?: return null
+        val h = match.groupValues[1].toIntOrNull() ?: return null
+        val m = match.groupValues[2].toIntOrNull() ?: return null
+        if (h !in 0..23 || m !in 0..59) return null
+        return h * 60 + m
+    }
+
+    fun formatMinutesOfDay(totalMinutes: Int): String {
+        val clamped = totalMinutes.coerceIn(0, 23 * 60 + 59)
+        val h = clamped / 60
+        val m = clamped % 60
+        return "%02d:%02d".format(h, m)
+    }
+
+    fun shortTimeHHmm(timeText: String): String {
+        val mins = parseTimeToMinutesOfDay(timeText) ?: return ""
+        return formatMinutesOfDay(mins)
+    }
+
+    fun computeLateMinutes(scanTimeText: String, cutoffTime: String): Int {
+        val scanMin = parseTimeToMinutesOfDay(scanTimeText) ?: return 0
+        val cutoffMin = parseTimeToMinutesOfDay(cutoffTime) ?: return 0
+        return (scanMin - cutoffMin).coerceAtLeast(0)
+    }
+
+    fun evaluateScanAttendanceTime(
+        scanTimeText: String,
+        cutoffTime: String,
+        autoDetectLate: Boolean
+    ): Pair<String, Int> {
+        val lateMin = computeLateMinutes(scanTimeText, cutoffTime)
+        return if (autoDetectLate && lateMin > 0) {
+            "Telat" to lateMin
+        } else {
+            "Hadir" to 0
+        }
+    }
+
+    fun parseAttendanceTimePolicy(json: String): AttendanceTimePolicy {
+        if (json.isBlank()) return AttendanceTimePolicy()
+        return runCatching {
+            val obj = JSONObject(json)
+            val autoDetect = when {
+                obj.has("autoDetectLate") -> obj.optBoolean("autoDetectLate", true)
+                obj.has("autoDetectLateOnScan") -> obj.optBoolean("autoDetectLateOnScan", true)
+                else -> true
+            }
+            AttendanceTimePolicy(
+                autoDetectLate = autoDetect,
+                studentLateCutoff = normalizeCutoffTime(obj.optString("studentLateCutoff", "07:30"), "07:30"),
+                officerLateCutoff = normalizeCutoffTime(obj.optString("officerLateCutoff", "07:15"), "07:15")
+            )
+        }.getOrDefault(AttendanceTimePolicy())
+    }
+
+    fun encodeAttendanceTimePolicy(policy: AttendanceTimePolicy): String {
+        return JSONObject().apply {
+            put("autoDetectLate", policy.autoDetectLate)
+            put("autoDetectLateOnScan", policy.autoDetectLate)
+            put("studentLateCutoff", normalizeCutoffTime(policy.studentLateCutoff, "07:30"))
+            put("officerLateCutoff", normalizeCutoffTime(policy.officerLateCutoff, "07:15"))
+        }.toString()
+    }
+
+    private fun extractRecordTime(scanTimeText: String, notes: String): String {
+        if (scanTimeText.isNotBlank()) return scanTimeText.trim()
+        val match = Regex("(\\d{2}:\\d{2}(?::\\d{2})?)").find(notes)
+        return match?.groupValues?.getOrNull(1).orEmpty()
+    }
 
     fun computeAttendanceRecaps(
         assignments: List<ExaminerAssignment>,
@@ -133,7 +233,9 @@ object OperationalAnalyticsEngine {
             if (rec.status.equals("Badal", ignoreCase = true) && rec.substituteName.isNotBlank()) {
                 val subKey = rec.substituteName.trim()
                 badalCredits[subKey] = (badalCredits[subKey] ?: 0) + 1
-            } else if (rec.dutyRole.equals("Badal", ignoreCase = true) && rec.status.equals("Hadir", ignoreCase = true)) {
+            } else if (rec.dutyRole.equals("Badal", ignoreCase = true) &&
+                (rec.status.equals("Hadir", ignoreCase = true) || rec.status.equals("Telat", ignoreCase = true))
+            ) {
                 val nameKey = rec.officerName.trim()
                 badalCredits[nameKey] = (badalCredits[nameKey] ?: 0) + 1
             }
@@ -150,12 +252,26 @@ object OperationalAnalyticsEngine {
             val myRecords = filteredRecords.filter { it.officerName.trim().equals(name, ignoreCase = true) }
 
             val hadir = myRecords.count { it.status.equals("Hadir", ignoreCase = true) }
+            val telat = myRecords.count { it.status.equals("Telat", ignoreCase = true) }
             val izin = myRecords.count { it.status.equals("Izin", ignoreCase = true) }
             val sakit = myRecords.count { it.status.equals("Sakit", ignoreCase = true) }
             val alpha = myRecords.count { it.status.equals("Alpha", ignoreCase = true) }
             val badalReplaced = myRecords.count { it.status.equals("Badal", ignoreCase = true) }
             val total = myRecords.size
-            val rate = if (total > 0) ((hadir * 100.0) / total).toInt() else 0
+            val rate = if (total > 0) (((hadir + telat) * 100.0) / total).toInt() else 0
+
+            val timedRecords = myRecords
+                .sortedByDescending { it.recordedAt }
+                .mapNotNull { rec ->
+                    val rawT = extractRecordTime(rec.scanTimeText, rec.notes)
+                    val mins = parseTimeToMinutesOfDay(rawT) ?: return@mapNotNull null
+                    shortTimeHHmm(rawT) to mins
+                }
+            val lastScan = timedRecords.firstOrNull()?.first.orEmpty()
+            val avgScan = if (timedRecords.isNotEmpty()) {
+                formatMinutesOfDay((timedRecords.sumOf { it.second } / timedRecords.size))
+            } else ""
+            val totalLateMin = myRecords.sumOf { it.lateMinutes.coerceAtLeast(0) }
 
             val roles = (myAssignments.map { it.dutyRole } + myRecords.map { it.dutyRole })
                 .filter { it.isNotBlank() }
@@ -174,6 +290,7 @@ object OperationalAnalyticsEngine {
                 dutyRoles = roles,
                 assignedClasses = classes,
                 hadirCount = hadir,
+                telatCount = telat,
                 izinCount = izin,
                 sakitCount = sakit,
                 alphaCount = alpha,
@@ -181,10 +298,13 @@ object OperationalAnalyticsEngine {
                 servedAsBadalCount = badalCredits.entries
                     .firstOrNull { it.key.equals(name, ignoreCase = true) }?.value ?: 0,
                 totalSessions = total,
-                attendanceRatePercent = rate
+                attendanceRatePercent = rate,
+                lastScanTime = lastScan,
+                avgScanTime = avgScan,
+                totalLateMinutes = totalLateMin
             )
         }.sortedWith(
-            compareByDescending<OfficerAttendanceRecap> { it.hadirCount }
+            compareByDescending<OfficerAttendanceRecap> { it.hadirCount + it.telatCount }
                 .thenByDescending { it.servedAsBadalCount }
                 .thenBy { it.officerName }
         )
@@ -225,6 +345,19 @@ object OperationalAnalyticsEngine {
             val total = myRecords.size
             val rate = if (total > 0) (((hadir + telat) * 100.0) / total).toInt() else 0
 
+            val timedRecords = myRecords
+                .sortedByDescending { it.recordedAt }
+                .mapNotNull { rec ->
+                    val rawT = extractRecordTime(rec.scanTimeText, rec.notes)
+                    val mins = parseTimeToMinutesOfDay(rawT) ?: return@mapNotNull null
+                    shortTimeHHmm(rawT) to mins
+                }
+            val lastScan = timedRecords.firstOrNull()?.first.orEmpty()
+            val avgScan = if (timedRecords.isNotEmpty()) {
+                formatMinutesOfDay((timedRecords.sumOf { it.second } / timedRecords.size))
+            } else ""
+            val totalLateMin = myRecords.sumOf { it.lateMinutes.coerceAtLeast(0) }
+
             StudentAttendanceRecap(
                 studentId = sid,
                 studentName = st?.name ?: myRecords.firstOrNull()?.studentName ?: sid,
@@ -236,7 +369,10 @@ object OperationalAnalyticsEngine {
                 sakitCount = sakit,
                 alphaCount = alpha,
                 totalSessions = total,
-                attendanceRatePercent = rate
+                attendanceRatePercent = rate,
+                lastScanTime = lastScan,
+                avgScanTime = avgScan,
+                totalLateMinutes = totalLateMin
             )
         }.sortedWith(
             compareByDescending<StudentAttendanceRecap> { it.hadirCount + it.telatCount }
@@ -361,6 +497,8 @@ object OperationalAnalyticsEngine {
                     status = obj.optString("status", "Hadir"),
                     substituteName = obj.optString("substituteName", ""),
                     notes = obj.optString("notes", ""),
+                    scanTimeText = obj.optString("scanTimeText", ""),
+                    lateMinutes = obj.optInt("lateMinutes", 0),
                     recordedBy = obj.optString("recordedBy", ""),
                     recordedAt = obj.optLong("recordedAt", 0L)
                 )
@@ -384,6 +522,8 @@ object OperationalAnalyticsEngine {
                 put("status", r.status)
                 put("substituteName", r.substituteName)
                 put("notes", r.notes)
+                put("scanTimeText", r.scanTimeText)
+                put("lateMinutes", r.lateMinutes)
                 put("recordedBy", r.recordedBy)
                 put("recordedAt", r.recordedAt)
             })
@@ -444,6 +584,8 @@ object OperationalAnalyticsEngine {
             (0 until arr.length()).mapNotNull { idx ->
                 val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
                 val id = obj.optString("id").ifBlank { return@mapNotNull null }
+                val rawScanTime = obj.optString("scanTimeText", "")
+                    .ifBlank { obj.optString("scanTime", "") }
                 StudentAttendanceRecord(
                     id = id,
                     studentId = obj.optString("studentId", ""),
@@ -454,6 +596,8 @@ object OperationalAnalyticsEngine {
                     phase = obj.optString("phase", "utama"),
                     status = obj.optString("status", "Hadir"),
                     notes = obj.optString("notes", ""),
+                    scanTimeText = rawScanTime,
+                    lateMinutes = obj.optInt("lateMinutes", 0),
                     recordedBy = obj.optString("recordedBy", ""),
                     recordedAt = obj.optLong("recordedAt", 0L)
                 )
@@ -474,6 +618,9 @@ object OperationalAnalyticsEngine {
                 put("phase", r.phase)
                 put("status", r.status)
                 put("notes", r.notes)
+                put("scanTimeText", r.scanTimeText)
+                put("scanTime", r.scanTimeText)
+                put("lateMinutes", r.lateMinutes)
                 put("recordedBy", r.recordedBy)
                 put("recordedAt", r.recordedAt)
             })

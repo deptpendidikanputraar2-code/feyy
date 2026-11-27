@@ -20,6 +20,7 @@ import com.example.data.local.StudentEntity
 import com.example.data.local.UserAccountEntity
 import com.example.data.remote.AppsScriptClient
 import com.example.data.remote.NetworkMonitor
+import com.example.domain.AttendanceTimePolicy
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScheduleItem
 import com.example.domain.ExamScoreValue
@@ -136,6 +137,9 @@ class PumpaktabRepository(private val context: Context) {
     val studentAttendanceFlow: Flow<List<StudentAttendanceRecord>> =
         prefs.prefsFlow.map { OperationalAnalyticsEngine.parseStudentAttendanceRecords(it.studentAttendanceJson) }
 
+    val attendanceTimePolicyFlow: Flow<AttendanceTimePolicy> =
+        prefs.prefsFlow.map { OperationalAnalyticsEngine.parseAttendanceTimePolicy(it.attendanceTimePolicyJson) }
+
     val juknisDocumentsFlow: Flow<List<JuknisDocument>> =
         prefs.prefsFlow.map { OperationalAnalyticsEngine.parseJuknisDocuments(it.juknisDocumentsJson) }
 
@@ -187,6 +191,22 @@ class PumpaktabRepository(private val context: Context) {
                 }
             }
 
+            // Inspect any remaining unsent queue items before applying remote snapshot
+            val remainingPending = dao.getPendingSyncOnce()
+            val pendingActions = remainingPending.map { it.action }.toSet()
+            val pendingSettingKeys = remainingPending
+                .filter { it.action == "saveSetting" }
+                .mapNotNull { runCatching { JSONObject(it.payloadJson).optString("key") }.getOrNull() }
+                .filter { it.isNotBlank() }
+                .toSet()
+
+            // Clear dirtySync flags once all outgoing exam score/check batches have been flushed
+            val hasPendingExamSync = pendingActions.contains("saveBulkMuhafadzoh") ||
+                pendingActions.contains("saveBulkTaftisy")
+            if (!hasPendingExamSync) {
+                dao.clearAllExamDirtyFlags()
+            }
+
             // 2. Fetch fresh snapshot from Google Sheet / Apps Script
             val sheetPing = AppsScriptClient.pingGoogleSheet()
             _sheetReachable.value = sheetPing
@@ -200,20 +220,29 @@ class PumpaktabRepository(private val context: Context) {
             }
 
             val remote = remoteRes.getOrThrow()
-            val prevStudentsCount = dao.getAllStudentsOnce().size
+            val hasValidRemoteSnapshot = remote.students.isNotEmpty() || remote.users.isNotEmpty()
+            val existingStudents = dao.getAllStudentsOnce()
+            val prevStudentsCount = existingStudents.size
             val existingFeedMap = dao.getAllFeedPostsOnce().associateBy { it.id }
             val prevExamMap = dao.getAllExamRecordsOnce().associateBy { it.key }
 
-            // Upsert students
+            // Upsert students and remove students deleted from Google Sheet
             if (remote.students.isNotEmpty()) {
+                val remoteStudentIds = remote.students.map { it.id }.toSet()
                 val entities = remote.students.map {
                     StudentEntity(it.id, it.name, it.classId, it.type, it.gender)
                 }
                 dao.upsertStudents(entities)
+                existingStudents.forEach { localStu ->
+                    if (localStu.id !in remoteStudentIds) {
+                        dao.deleteStudentById(localStu.id)
+                    }
+                }
             }
 
-            // Upsert exam records (respect dirty local edits until flushed)
+            // Upsert exam records (respect dirty local edits until flushed) and prune deleted records
             val newExamEntities = mutableListOf<ExamRecordEntity>()
+            val remoteActiveExamKeys = mutableSetOf<String>()
             var scoreChangesCount = 0
             val studentIds = remote.students.map { it.id }.toSet() +
                 remote.scores.values.flatMap { it.keys } +
@@ -225,11 +254,12 @@ class PumpaktabRepository(private val context: Context) {
                 studentIds.forEach { stuId ->
                     val key = "${phase}_$stuId"
                     val existing = prevExamMap[key]
-                    if (existing?.dirtySync == true) return@forEach
 
                     val sc = pScores[stuId]
                     val chk = pChecks[stuId]
                     if (sc != null || chk != null) {
+                        remoteActiveExamKeys.add(key)
+                        if (existing?.dirtySync == true) return@forEach
                         val checksJson = JSONObject().apply {
                             chk?.forEach { (sub, v) -> put(sub, v) }
                         }.toString()
@@ -254,6 +284,14 @@ class PumpaktabRepository(private val context: Context) {
             }
             if (newExamEntities.isNotEmpty()) {
                 dao.upsertExamRecords(newExamEntities)
+            }
+            if (hasValidRemoteSnapshot && !hasPendingExamSync) {
+                prevExamMap.forEach { (key, existing) ->
+                    if (!existing.dirtySync && key !in remoteActiveExamKeys) {
+                        dao.deleteExamRecordByKey(key)
+                        scoreChangesCount++
+                    }
+                }
             }
 
             // Upsert remote role/user credentials & profiles encrypted locally via Android Keystore
@@ -317,9 +355,12 @@ class PumpaktabRepository(private val context: Context) {
                 prefs.mergeRemoteUserPhotos(remotePhotosToMerge)
             }
 
-            // Upsert feed posts (preserve existing timestamps and local photos)
+            // Upsert feed posts (preserve existing timestamps and local photos) & prune deleted
+            val hasPendingFeedSync = pendingActions.contains("saveFeedPost") ||
+                pendingActions.contains("toggleLikePost") ||
+                pendingActions.contains("addCommentPost")
             var newFeedCount = 0
-            if (remote.feedPosts.isNotEmpty()) {
+            if (remote.feedPosts.isNotEmpty() && !hasPendingFeedSync) {
                 val baseTime = System.currentTimeMillis()
                 val entities = remote.feedPosts.mapIndexed { idx, p ->
                     val existing = existingFeedMap[p.id]
@@ -350,11 +391,22 @@ class PumpaktabRepository(private val context: Context) {
                 }
                 dao.upsertFeedPosts(entities)
             }
+            if (hasValidRemoteSnapshot && !hasPendingFeedSync) {
+                val remoteFeedIds = remote.feedPosts.map { it.id }.toSet()
+                existingFeedMap.keys.forEach { localId ->
+                    if (localId !in remoteFeedIds) {
+                        dao.deleteFeedPostById(localId)
+                    }
+                }
+            }
 
-            // Upsert Surat Archive & Reminders
+            // Upsert Surat Archive & Reminders & prune deleted items
+            val hasPendingSuratSync = pendingActions.contains("saveSurat") ||
+                pendingActions.contains("acknowledgeSuratReminder") ||
+                pendingActions.contains("updateSuratReminderCount")
             var newSuratCount = 0
-            if (remote.suratList.isNotEmpty()) {
-                val existingSuratMap = dao.getAllLetterArchivesOnce().associateBy { it.id }
+            val existingSuratMap = dao.getAllLetterArchivesOnce().associateBy { it.id }
+            if (remote.suratList.isNotEmpty() && !hasPendingSuratSync) {
                 val suratEntities = remote.suratList.map { s ->
                     val existing = existingSuratMap[s.id]
                     if (existing == null) newSuratCount++
@@ -378,9 +430,17 @@ class PumpaktabRepository(private val context: Context) {
                 }
                 dao.upsertLetterArchives(suratEntities)
             }
+            if (hasValidRemoteSnapshot && !hasPendingSuratSync) {
+                val remoteSuratIds = remote.suratList.map { it.id }.toSet()
+                existingSuratMap.keys.forEach { localId ->
+                    if (localId !in remoteSuratIds) {
+                        dao.deleteLetterArchiveById(localId)
+                    }
+                }
+            }
 
-            if (remote.reminders.isNotEmpty()) {
-                val existingRemMap = dao.getAllRecipientRemindersOnce().associateBy { it.id }
+            val existingRemMap = dao.getAllRecipientRemindersOnce().associateBy { it.id }
+            if (remote.reminders.isNotEmpty() && !hasPendingSuratSync) {
                 val remEntities = remote.reminders.map { r ->
                     val existing = existingRemMap[r.id]
                     val isAcked = r.acknowledged || (existing?.acknowledged == true)
@@ -408,34 +468,68 @@ class PumpaktabRepository(private val context: Context) {
                 }
                 dao.upsertRecipientReminders(remEntities)
             }
+            if (hasValidRemoteSnapshot && !hasPendingSuratSync) {
+                val remoteRemIds = remote.reminders.map { it.id }.toSet()
+                existingRemMap.keys.forEach { localId ->
+                    if (localId !in remoteRemIds) {
+                        dao.deleteRecipientReminderById(localId)
+                    }
+                }
+            }
 
-            // Update settings & custom limits
-            remote.settings["loadingText"]?.let { prefs.setLoadingText(it) }
-            remote.settings["menuAccess"]?.let { prefs.setMenuAccessJson(it) }
-            remote.settings["customMuhafadzohLimits"]?.let { prefs.setCustomMuhafadzohLimitsJson(it) }
-            remote.settings["customTaftisyCurriculum"]?.let { prefs.setCustomTaftisyCurriculumJson(it) }
-
-            // Merge operational schedules, examiner assignments, attendance & juknis PDFs
+            // Update settings, custom limits, attendance time policy & student attendance
             val currentPrefs = prefs.prefsFlow.first()
-            val remainingPending = dao.getPendingSyncOnce()
-            val pendingActions = remainingPending.map { it.action }.toSet()
+            if ("loadingText" !in pendingSettingKeys) {
+                remote.settings["loadingText"]?.let { prefs.setLoadingText(it) }
+            }
+            if ("menuAccess" !in pendingSettingKeys) {
+                remote.settings["menuAccess"]?.let { prefs.setMenuAccessJson(it) }
+            }
+            if ("customMuhafadzohLimits" !in pendingSettingKeys) {
+                remote.settings["customMuhafadzohLimits"]?.let { prefs.setCustomMuhafadzohLimitsJson(it) }
+            }
+            if ("customTaftisyCurriculum" !in pendingSettingKeys) {
+                remote.settings["customTaftisyCurriculum"]?.let { prefs.setCustomTaftisyCurriculumJson(it) }
+            }
+            if ("attendance_time_policy_json" !in pendingSettingKeys) {
+                remote.settings["attendance_time_policy_json"]?.takeIf { it.isNotBlank() }?.let { rawPolicy ->
+                    val parsed = OperationalAnalyticsEngine.parseAttendanceTimePolicy(rawPolicy)
+                    prefs.setAttendanceTimePolicyJson(OperationalAnalyticsEngine.encodeAttendanceTimePolicy(parsed))
+                }
+            }
+            if ("student_attendance_json" !in pendingSettingKeys) {
+                val remoteRawStudentAtt = remote.settings["student_attendance_json"]
+                if (remoteRawStudentAtt != null) {
+                    val remoteRecords = OperationalAnalyticsEngine.parseStudentAttendanceRecords(remoteRawStudentAtt)
+                    prefs.setStudentAttendanceJson(
+                        OperationalAnalyticsEngine.encodeStudentAttendanceRecords(
+                            remoteRecords.sortedByDescending { it.recordedAt }
+                        )
+                    )
+                } else {
+                    val localRecords = OperationalAnalyticsEngine.parseStudentAttendanceRecords(currentPrefs.studentAttendanceJson)
+                    if (localRecords.isNotEmpty()) {
+                        val encodedLocal = OperationalAnalyticsEngine.encodeStudentAttendanceRecords(localRecords)
+                        val payload = JSONObject().apply {
+                            put("key", "student_attendance_json")
+                            put("value", encodedLocal)
+                        }.toString()
+                        enqueueOrSend("saveSetting", payload, "Migrasi Absensi Santri (${localRecords.size} data)")
+                    }
+                }
+            }
 
-            if (remote.jadwalUjian.isNotEmpty() || !pendingActions.any { it.contains("JadwalUjian") }) {
-                if (remote.jadwalUjian.isNotEmpty()) {
-                    prefs.setExamSchedulesJson(OperationalAnalyticsEngine.encodeSchedules(remote.jadwalUjian))
-                }
+            // Synchronize operational schedules, examiner assignments, attendance, juknis PDFs & keuangan
+            if (hasValidRemoteSnapshot && !pendingActions.any { it.contains("JadwalUjian") }) {
+                prefs.setExamSchedulesJson(OperationalAnalyticsEngine.encodeSchedules(remote.jadwalUjian))
             }
-            if (remote.petugasUjian.isNotEmpty() || !pendingActions.any { it.contains("PetugasUjian") }) {
-                if (remote.petugasUjian.isNotEmpty()) {
-                    prefs.setExaminerAssignmentsJson(OperationalAnalyticsEngine.encodeAssignments(remote.petugasUjian))
-                }
+            if (hasValidRemoteSnapshot && !pendingActions.any { it.contains("PetugasUjian") }) {
+                prefs.setExaminerAssignmentsJson(OperationalAnalyticsEngine.encodeAssignments(remote.petugasUjian))
             }
-            if (remote.absensiPetugas.isNotEmpty() || !pendingActions.any { it.contains("AbsensiPetugas") }) {
-                if (remote.absensiPetugas.isNotEmpty()) {
-                    prefs.setOfficerAttendanceJson(OperationalAnalyticsEngine.encodeAttendanceRecords(remote.absensiPetugas))
-                }
+            if (hasValidRemoteSnapshot && !pendingActions.any { it.contains("AbsensiPetugas") }) {
+                prefs.setOfficerAttendanceJson(OperationalAnalyticsEngine.encodeAttendanceRecords(remote.absensiPetugas))
             }
-            if (remote.juknisList.isNotEmpty()) {
+            if (hasValidRemoteSnapshot && !pendingActions.any { it.contains("JuknisDokumen") }) {
                 val localJuknisMap = OperationalAnalyticsEngine.parseJuknisDocuments(currentPrefs.juknisDocumentsJson)
                     .associateBy { it.id }
                 val mergedJuknis = remote.juknisList.map { remoteDoc ->
@@ -447,17 +541,17 @@ class PumpaktabRepository(private val context: Context) {
                 }
                 prefs.setJuknisDocumentsJson(OperationalAnalyticsEngine.encodeJuknisDocuments(mergedJuknis))
             }
-            if (remote.keuanganList.isNotEmpty() || !pendingActions.any { it.contains("Keuangan") }) {
-                if (remote.keuanganList.isNotEmpty()) {
-                    prefs.setFinanceTransactionsJson(FinanceAnalyticsEngine.encodeTransactions(remote.keuanganList))
-                }
+            if (hasValidRemoteSnapshot && !pendingActions.any { it.contains("Keuangan") }) {
+                prefs.setFinanceTransactionsJson(FinanceAnalyticsEngine.encodeTransactions(remote.keuanganList))
             }
-            remote.settings["templateConfigs"]?.let { remoteTplJson ->
-                if (remoteTplJson.isNotBlank() && remoteTplJson != "{}") {
-                    val localMap = TemplateConfigCodec.parseMap(currentPrefs.templateConfigsJson).toMutableMap()
-                    val remoteMap = TemplateConfigCodec.parseMap(remoteTplJson)
-                    remoteMap.forEach { (k, v) -> if (!localMap.containsKey(k)) localMap[k] = v }
-                    prefs.setTemplateConfigsJson(TemplateConfigCodec.encodeMap(localMap))
+            if ("templateConfigs" !in pendingSettingKeys) {
+                remote.settings["templateConfigs"]?.let { remoteTplJson ->
+                    if (remoteTplJson.isNotBlank() && remoteTplJson != "{}") {
+                        val localMap = TemplateConfigCodec.parseMap(currentPrefs.templateConfigsJson).toMutableMap()
+                        val remoteMap = TemplateConfigCodec.parseMap(remoteTplJson)
+                        remoteMap.forEach { (k, v) -> localMap[k] = v }
+                        prefs.setTemplateConfigsJson(TemplateConfigCodec.encodeMap(localMap))
+                    }
                 }
             }
 
@@ -499,13 +593,24 @@ class PumpaktabRepository(private val context: Context) {
         passwordInput: String,
         enableBiometric: Boolean? = null
     ): Result<ActiveUserSession> {
-        val accounts = dao.getAllUserAccountsOnce()
-        val matched = accounts.firstOrNull {
+        var accounts = dao.getAllUserAccountsOnce()
+        var matched = accounts.firstOrNull {
             it.accountKey.equals(accountOrRole.trim(), ignoreCase = true) ||
                 it.displayName.equals(accountOrRole.trim(), ignoreCase = true)
-        } ?: return Result.failure(IllegalArgumentException("Akun atau Role '$accountOrRole' tidak ditemukan."))
-
-        val decrypted = SecurityManager.decrypt(matched.encryptedPassword)
+        }
+        var decrypted = matched?.let { SecurityManager.decrypt(it.encryptedPassword) }.orEmpty()
+        if ((matched == null || decrypted.isEmpty()) && networkMonitor.checkCurrentConnectivity()) {
+            syncWithCloud(triggerNotification = false)
+            accounts = dao.getAllUserAccountsOnce()
+            matched = accounts.firstOrNull {
+                it.accountKey.equals(accountOrRole.trim(), ignoreCase = true) ||
+                    it.displayName.equals(accountOrRole.trim(), ignoreCase = true)
+            }
+            decrypted = matched?.let { SecurityManager.decrypt(it.encryptedPassword) }.orEmpty()
+        }
+        if (matched == null) {
+            return Result.failure(IllegalArgumentException("Akun atau Role '$accountOrRole' tidak ditemukan."))
+        }
         if (decrypted.isEmpty()) {
             return Result.failure(IllegalStateException("Data password belum tersinkron dari server. Hubungkan internet lalu Segarkan."))
         }
@@ -689,12 +794,12 @@ class PumpaktabRepository(private val context: Context) {
     ): String {
         val payloadArr = JSONArray()
         val entities = mutableListOf<ExamRecordEntity>()
-        val online = networkMonitor.checkCurrentConnectivity()
+        val existingMap = dao.getAllExamRecordsOnce().associateBy { it.key }
 
         students.forEach { s ->
             val sc = scores[s.id] ?: ExamScoreValue()
             val key = "${phase}_${s.id}"
-            val existing = dao.getAllExamRecordsOnce().firstOrNull { it.key == key }
+            val existing = existingMap[key]
             entities.add(
                 ExamRecordEntity(
                     key = key,
@@ -704,7 +809,7 @@ class PumpaktabRepository(private val context: Context) {
                     bayan = sc.bayan,
                     checksJson = existing?.checksJson ?: "{}",
                     updatedAt = System.currentTimeMillis(),
-                    dirtySync = !online
+                    dirtySync = true
                 )
             )
             payloadArr.put(
@@ -725,6 +830,9 @@ class PumpaktabRepository(private val context: Context) {
             payloadJson = payloadArr.toString(),
             description = "Nilai Muhafadzoh $phase (${students.size} santri)"
         )
+        if (sent) {
+            entities.forEach { dao.clearExamDirtyFlag(it.key) }
+        }
         return if (sent) {
             notifyEvent("Nilai Muhafadzoh Tersinkron", "${students.size} data berhasil dikirim ke Google Sheet.", "SYNC")
             "Berhasil disimpan & disinkronkan ke Google Sheet!"
@@ -740,7 +848,7 @@ class PumpaktabRepository(private val context: Context) {
     ): String {
         val payloadArr = JSONArray()
         val entities = mutableListOf<ExamRecordEntity>()
-        val online = networkMonitor.checkCurrentConnectivity()
+        val existingMap = dao.getAllExamRecordsOnce().associateBy { it.key }
 
         students.forEach { s ->
             val stuChecks = checksMap[s.id].orEmpty()
@@ -748,7 +856,7 @@ class PumpaktabRepository(private val context: Context) {
                 stuChecks.forEach { (k, v) -> put(k, v) }
             }
             val key = "${phase}_${s.id}"
-            val existing = dao.getAllExamRecordsOnce().firstOrNull { it.key == key }
+            val existing = existingMap[key]
             entities.add(
                 ExamRecordEntity(
                     key = key,
@@ -758,7 +866,7 @@ class PumpaktabRepository(private val context: Context) {
                     bayan = existing?.bayan ?: "",
                     checksJson = checksObj.toString(),
                     updatedAt = System.currentTimeMillis(),
-                    dirtySync = !online
+                    dirtySync = true
                 )
             )
             payloadArr.put(
@@ -778,6 +886,9 @@ class PumpaktabRepository(private val context: Context) {
             payloadJson = payloadArr.toString(),
             description = "Nilai Taftisy $phase (${students.size} santri)"
         )
+        if (sent) {
+            entities.forEach { dao.clearExamDirtyFlag(it.key) }
+        }
         return if (sent) {
             notifyEvent("Nilai Taftisy Tersinkron", "${students.size} data berhasil dikirim ke Google Sheet.", "SYNC")
             "Berhasil disimpan & disinkronkan ke Google Sheet!"
@@ -1205,30 +1316,38 @@ class PumpaktabRepository(private val context: Context) {
     // --- Absensi Kehadiran Petugas ---
 
     suspend fun saveOfficerAttendance(record: OfficerAttendanceRecord): Boolean {
+        val effectiveNotes = if (record.scanTimeText.isNotBlank() && !record.notes.contains(record.scanTimeText)) {
+            if (record.notes.isBlank()) "Pukul ${record.scanTimeText}" else "${record.notes} (Pukul ${record.scanTimeText})"
+        } else {
+            record.notes
+        }
+        val normalizedRecord = record.copy(notes = effectiveNotes)
         val current = OperationalAnalyticsEngine.parseAttendanceRecords(prefs.prefsFlow.first().officerAttendanceJson)
             .filterNot {
-                it.id == record.id ||
-                    (it.assignmentId.isNotBlank() && it.assignmentId == record.assignmentId && it.sessionDate == record.sessionDate)
-            } + record
+                it.id == normalizedRecord.id ||
+                    (it.assignmentId.isNotBlank() && it.assignmentId == normalizedRecord.assignmentId && it.sessionDate == normalizedRecord.sessionDate)
+            } + normalizedRecord
         val sorted = current.sortedByDescending { it.recordedAt }
         prefs.setOfficerAttendanceJson(OperationalAnalyticsEngine.encodeAttendanceRecords(sorted))
         val payload = JSONObject().apply {
-            put("id", record.id)
-            put("assignmentId", record.assignmentId)
-            put("officerName", record.officerName)
-            put("dutyRole", record.dutyRole)
-            put("phase", record.phase)
-            put("classOrRegu", record.classOrRegu)
-            put("sessionDate", record.sessionDate)
-            put("dayName", record.dayName)
-            put("timeRange", record.timeRange)
-            put("status", record.status)
-            put("substituteName", record.substituteName)
-            put("notes", record.notes)
-            put("recordedBy", record.recordedBy)
-            put("recordedAt", record.recordedAt)
+            put("id", normalizedRecord.id)
+            put("assignmentId", normalizedRecord.assignmentId)
+            put("officerName", normalizedRecord.officerName)
+            put("dutyRole", normalizedRecord.dutyRole)
+            put("phase", normalizedRecord.phase)
+            put("classOrRegu", normalizedRecord.classOrRegu)
+            put("sessionDate", normalizedRecord.sessionDate)
+            put("dayName", normalizedRecord.dayName)
+            put("timeRange", normalizedRecord.timeRange)
+            put("status", normalizedRecord.status)
+            put("substituteName", normalizedRecord.substituteName)
+            put("notes", normalizedRecord.notes)
+            put("scanTimeText", normalizedRecord.scanTimeText)
+            put("lateMinutes", normalizedRecord.lateMinutes)
+            put("recordedBy", normalizedRecord.recordedBy)
+            put("recordedAt", normalizedRecord.recordedAt)
         }.toString()
-        return enqueueOrSend("saveAbsensiPetugas", payload, "Absensi ${record.officerName} (${record.status})")
+        return enqueueOrSend("saveAbsensiPetugas", payload, "Absensi ${normalizedRecord.officerName} (${normalizedRecord.status})")
     }
 
     suspend fun markAllOfficersPresent(
@@ -1238,6 +1357,7 @@ class PumpaktabRepository(private val context: Context) {
     ): Boolean {
         if (assignments.isEmpty()) return true
         val now = System.currentTimeMillis()
+        val timeText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("id", "ID")).format(java.util.Date(now))
         val newRecords = assignments.map { a ->
             val stableId = "abs_${a.id}_${sessionDate.replace(Regex("[^A-Za-z0-9]"), "_")}"
             OfficerAttendanceRecord(
@@ -1252,7 +1372,9 @@ class PumpaktabRepository(private val context: Context) {
                 timeRange = a.timeRange,
                 status = "Hadir",
                 substituteName = "",
-                notes = "",
+                notes = "Absen massal (Pukul $timeText)",
+                scanTimeText = timeText,
+                lateMinutes = 0,
                 recordedBy = recordedBy,
                 recordedAt = now
             )
@@ -1278,6 +1400,8 @@ class PumpaktabRepository(private val context: Context) {
                     put("status", r.status)
                     put("substituteName", r.substituteName)
                     put("notes", r.notes)
+                    put("scanTimeText", r.scanTimeText)
+                    put("lateMinutes", r.lateMinutes)
                     put("recordedBy", r.recordedBy)
                     put("recordedAt", r.recordedAt)
                 })
@@ -1288,17 +1412,42 @@ class PumpaktabRepository(private val context: Context) {
 
     // --- Absensi Kehadiran Santri (Barcode Cepat) ---
 
-    suspend fun saveStudentAttendance(record: StudentAttendanceRecord) {
-        saveStudentAttendanceBatch(listOf(record))
+    suspend fun saveStudentAttendance(record: StudentAttendanceRecord): Boolean {
+        return saveStudentAttendanceBatch(listOf(record))
     }
 
-    suspend fun saveStudentAttendanceBatch(records: List<StudentAttendanceRecord>) {
-        if (records.isEmpty()) return
+    suspend fun saveStudentAttendanceBatch(records: List<StudentAttendanceRecord>): Boolean {
+        if (records.isEmpty()) return true
         val replacedKeys = records.map { "${it.studentId}::${it.sessionDate}::${it.phase}" }.toSet()
         val existing = OperationalAnalyticsEngine.parseStudentAttendanceRecords(prefs.prefsFlow.first().studentAttendanceJson)
             .filterNot { "${it.studentId}::${it.sessionDate}::${it.phase}" in replacedKeys }
         val merged = (records + existing).sortedByDescending { it.recordedAt }
-        prefs.setStudentAttendanceJson(OperationalAnalyticsEngine.encodeStudentAttendanceRecords(merged))
+        val encoded = OperationalAnalyticsEngine.encodeStudentAttendanceRecords(merged)
+        prefs.setStudentAttendanceJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "student_attendance_json")
+            put("value", encoded)
+        }.toString()
+        return enqueueOrSend("saveSetting", payload, "Absensi Santri (${records.size} data)")
+    }
+
+    suspend fun saveAttendanceTimePolicy(policy: AttendanceTimePolicy): Boolean {
+        val normalized = AttendanceTimePolicy(
+            autoDetectLate = policy.autoDetectLate,
+            studentLateCutoff = OperationalAnalyticsEngine.normalizeCutoffTime(policy.studentLateCutoff, "07:30"),
+            officerLateCutoff = OperationalAnalyticsEngine.normalizeCutoffTime(policy.officerLateCutoff, "07:15")
+        )
+        val encoded = OperationalAnalyticsEngine.encodeAttendanceTimePolicy(normalized)
+        prefs.setAttendanceTimePolicyJson(encoded)
+        val payload = JSONObject().apply {
+            put("key", "attendance_time_policy_json")
+            put("value", encoded)
+        }.toString()
+        return enqueueOrSend(
+            action = "saveSetting",
+            payloadJson = payload,
+            description = "Batas Telat (${normalized.studentLateCutoff} / ${normalized.officerLateCutoff})"
+        )
     }
 
     suspend fun markAllStudentsPresent(
@@ -1306,9 +1455,10 @@ class PumpaktabRepository(private val context: Context) {
         sessionDate: String,
         phase: String,
         recordedBy: String
-    ) {
-        if (students.isEmpty()) return
+    ): Boolean {
+        if (students.isEmpty()) return true
         val now = System.currentTimeMillis()
+        val timeText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("id", "ID")).format(java.util.Date(now))
         val cleanDate = sessionDate.trim()
         val cleanPhase = phase.trim()
         val dateSlug = cleanDate.replace(Regex("[^A-Za-z0-9]"), "_")
@@ -1322,12 +1472,14 @@ class PumpaktabRepository(private val context: Context) {
                 sessionDate = cleanDate,
                 phase = cleanPhase,
                 status = "Hadir",
-                notes = "Absen massal",
+                notes = "Absen massal ($timeText)",
+                scanTimeText = timeText,
+                lateMinutes = 0,
                 recordedBy = recordedBy,
                 recordedAt = now
             )
         }
-        saveStudentAttendanceBatch(newRecords)
+        return saveStudentAttendanceBatch(newRecords)
     }
 
     // --- Juknis / Teknis PDF ---
@@ -1498,6 +1650,19 @@ class PumpaktabRepository(private val context: Context) {
         if (networkMonitor.checkCurrentConnectivity()) {
             val res = sendActionWithMedia(action, payloadJson)
             if (res.isSuccess) return true
+        }
+        if (action == "saveSetting") {
+            val newKey = runCatching { JSONObject(payloadJson).optString("key") }.getOrNull()
+            if (!newKey.isNullOrBlank()) {
+                dao.getPendingSyncOnce()
+                    .filter { it.action == "saveSetting" }
+                    .forEach { queued ->
+                        val queuedKey = runCatching { JSONObject(queued.payloadJson).optString("key") }.getOrNull()
+                        if (queuedKey == newKey) {
+                            dao.deletePendingSync(queued.id)
+                        }
+                    }
+            }
         }
         dao.enqueuePendingSync(
             PendingSyncEntity(

@@ -1,0 +1,20 @@
+{
+  "name": "PUMPAKTAB — Portal Ujian & Absensi Madin",
+  "short_name": "PUMPAKTAB",
+  "description": "Aplikasi PWA PUMPAKTAB terintegrasi langsung dengan database Google Sheets & APK Android.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#070D19",
+  "theme_color": "#0F172A",
+  "lang": "id",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

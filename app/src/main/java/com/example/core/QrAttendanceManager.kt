@@ -230,14 +230,14 @@ object QrAttendanceManager {
     }
 
     private val distinctPalette = intArrayOf(
-        Color.parseColor("#059669"), // Emerald
-        Color.parseColor("#0284C7"), // Sky Blue
-        Color.parseColor("#7C3AED"), // Violet
-        Color.parseColor("#D97706"), // Amber
-        Color.parseColor("#DB2777"), // Rose Pink
-        Color.parseColor("#0D9488"), // Teal
-        Color.parseColor("#4F46E5"), // Indigo
-        Color.parseColor("#EA580C")  // Deep Orange
+        0xFF059669.toInt(), // Emerald
+        0xFF0284C7.toInt(), // Sky Blue
+        0xFF7C3AED.toInt(), // Violet
+        0xFFD97706.toInt(), // Amber
+        0xFFDB2777.toInt(), // Rose Pink
+        0xFF0D9488.toInt(), // Teal
+        0xFF4F46E5.toInt(), // Indigo
+        0xFFEA580C.toInt()  // Deep Orange
     )
 
     fun distinctAccentColorInt(key: String): Int {

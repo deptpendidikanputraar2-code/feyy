@@ -4,6 +4,7 @@ import com.example.core.FeedTimeFormatter
 import com.example.core.QrAttendanceManager
 import com.example.core.QrResolveResult
 import com.example.core.SecurityManager
+import com.example.core.StudentBarcodeResolveResult
 import com.example.data.BiometricSessionPolicy
 import com.example.data.local.UserAccountEntity
 import com.example.domain.CurriculumData
@@ -16,6 +17,7 @@ import com.example.domain.FinanceTransaction
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
 import com.example.domain.RemidiDashboardFilter
+import com.example.domain.StudentAttendanceRecord
 import com.example.domain.StudentItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -476,5 +478,130 @@ class DashboardAnalyticsTest {
 
         val formatted = FinanceAnalyticsEngine.formatRupiah(1_500_000L)
         assertTrue(formatted.startsWith("Rp ") && formatted.contains("1.500.000"))
+    }
+
+    @Test
+    fun `student barcode resolves qr code128 raw id and disambiguates duplicate names by class`() {
+        val ahmad1A = StudentItem("1001", "Ahmad Fauzi", "1A", "1", "Putra")
+        val ahmad2B = StudentItem("1002", "Ahmad Fauzi", "2B", "2", "Putra")
+        val siti = StudentItem("1003", "Siti Aisyah", "1A", "1", "Putri")
+        val students = listOf(ahmad1A, ahmad2B, siti)
+
+        // 1. Official QR payload
+        val qr = QrAttendanceManager.encodeStudentQr(ahmad1A)
+        val resQr = QrAttendanceManager.resolveScannedStudentBarcode(qr, students)
+        assertTrue(resQr is StudentBarcodeResolveResult.Matched)
+        assertEquals("1001", (resQr as StudentBarcodeResolveResult.Matched).student.id)
+
+        // 2. Compact 1D Code128 payload (SNT-<id>)
+        val compact = QrAttendanceManager.encodeStudentCompactCode(siti)
+        assertEquals("SNT-1003", compact)
+        val resCompact = QrAttendanceManager.resolveScannedStudentBarcode(compact, students)
+        assertTrue(resCompact is StudentBarcodeResolveResult.Matched)
+        assertEquals("1003", (resCompact as StudentBarcodeResolveResult.Matched).student.id)
+
+        // 3. Direct NIS / ID match
+        val resRawId = QrAttendanceManager.resolveScannedStudentBarcode("1002", students)
+        assertTrue(resRawId is StudentBarcodeResolveResult.Matched)
+        assertEquals("2B", (resRawId as StudentBarcodeResolveResult.Matched).student.classId)
+
+        // 4. Duplicate name without class filter -> MultipleMatches; with class filter -> Matched
+        val resAmbiguous = QrAttendanceManager.resolveScannedStudentBarcode("Ahmad Fauzi", students, "Semua Kelas")
+        assertTrue(resAmbiguous is StudentBarcodeResolveResult.MultipleMatches)
+        assertEquals(2, (resAmbiguous as StudentBarcodeResolveResult.MultipleMatches).candidates.size)
+
+        val resScoped = QrAttendanceManager.resolveScannedStudentBarcode("Ahmad Fauzi", students, "2B")
+        assertTrue(resScoped is StudentBarcodeResolveResult.Matched)
+        assertEquals("1002", (resScoped as StudentBarcodeResolveResult.Matched).student.id)
+
+        // 5. Unknown code
+        val resUnknown = QrAttendanceManager.resolveScannedStudentBarcode("SNT-9999", students)
+        assertTrue(resUnknown is StudentBarcodeResolveResult.NotFound)
+
+        // 6. Distinct visual identity helpers (deterministic color + initials)
+        assertEquals(
+            QrAttendanceManager.distinctAccentColorInt("1001"),
+            QrAttendanceManager.distinctAccentColorInt("1001")
+        )
+        assertEquals("AF", QrAttendanceManager.personInitials("Ahmad Fauzi"))
+        assertEquals("ZA", QrAttendanceManager.personInitials("Zaid"))
+        assertEquals("ST", QrAttendanceManager.personInitials("   "))
+    }
+
+    @Test
+    fun `student attendance recap aggregates hadir telat izin sakit alpha and filters accurately`() {
+        val students = listOf(
+            StudentItem("1001", "Ahmad Fauzi", "1A", "1", "Putra"),
+            StudentItem("1002", "Budi Santoso", "1A", "1", "Putra"),
+            StudentItem("1003", "Siti Aisyah", "1A", "1", "Putri")
+        )
+        val records = listOf(
+            StudentAttendanceRecord("r1", "1001", "Ahmad Fauzi", "1A", "Putra", "26 Nov 2026", "utama", "Hadir"),
+            StudentAttendanceRecord("r2", "1001", "Ahmad Fauzi", "1A", "Putra", "27 Nov 2026", "utama", "Telat"),
+            StudentAttendanceRecord("r3", "1002", "Budi Santoso", "1A", "Putra", "26 Nov 2026", "utama", "Hadir"),
+            StudentAttendanceRecord("r4", "1002", "Budi Santoso", "1A", "Putra", "27 Nov 2026", "utama", "Alpha"),
+            StudentAttendanceRecord("r5", "1003", "Siti Aisyah", "1A", "Putri", "26 Nov 2026", "utama", "Sakit"),
+            StudentAttendanceRecord("r6", "1001", "Ahmad Fauzi", "1A", "Putra", "25 Nov 2026", "pra", "Izin")
+        )
+
+        val putraUtama = OperationalAnalyticsEngine.computeStudentAttendanceRecaps(
+            students = students,
+            records = records,
+            phaseFilter = "utama",
+            classFilter = "1A",
+            genderFilter = "Putra"
+        )
+        assertEquals(2, putraUtama.size)
+
+        val ahmad = putraUtama.first { it.studentId == "1001" }
+        assertEquals(1, ahmad.hadirCount)
+        assertEquals(1, ahmad.telatCount)
+        assertEquals(0, ahmad.izinCount) // "pra" record excluded
+        assertEquals(2, ahmad.totalSessions)
+        assertEquals(100, ahmad.attendanceRatePercent)
+
+        val budi = putraUtama.first { it.studentId == "1002" }
+        assertEquals(1, budi.hadirCount)
+        assertEquals(1, budi.alphaCount)
+        assertEquals(50, budi.attendanceRatePercent)
+    }
+
+    @Test
+    fun `qr scan time evaluation applies admin cutoff and aggregates scan times into recap`() {
+        assertEquals("07:05", OperationalAnalyticsEngine.normalizeCutoffTime("7:5"))
+        assertEquals("07:30", OperationalAnalyticsEngine.normalizeCutoffTime("invalid", "07:30"))
+
+        val (stOnTime, lateOnTime) = OperationalAnalyticsEngine.evaluateScanAttendanceTime("07:25:10", "07:30", true)
+        assertEquals("Hadir", stOnTime)
+        assertEquals(0, lateOnTime)
+
+        val (stLate, lateMin) = OperationalAnalyticsEngine.evaluateScanAttendanceTime("07:42:55", "07:30", true)
+        assertEquals("Telat", stLate)
+        assertEquals(12, lateMin)
+
+        val (stDisabled, lateDisabled) = OperationalAnalyticsEngine.evaluateScanAttendanceTime("08:00:00", "07:30", false)
+        assertEquals("Hadir", stDisabled)
+        assertEquals(0, lateDisabled)
+
+        val students = listOf(StudentItem("2001", "Zaki Ahmad", "1A", "1", "Putra"))
+        val records = listOf(
+            StudentAttendanceRecord(
+                id = "t1", studentId = "2001", studentName = "Zaki Ahmad", classId = "1A", gender = "Putra",
+                sessionDate = "26 Nov 2026", phase = "utama", status = "Hadir",
+                scanTimeText = "07:10:00", lateMinutes = 0, recordedAt = 100L
+            ),
+            StudentAttendanceRecord(
+                id = "t2", studentId = "2001", studentName = "Zaki Ahmad", classId = "1A", gender = "Putra",
+                sessionDate = "27 Nov 2026", phase = "utama", status = "Telat",
+                scanTimeText = "07:40:15", lateMinutes = 10, recordedAt = 200L
+            )
+        )
+
+        val recap = OperationalAnalyticsEngine.computeStudentAttendanceRecaps(students, records).first()
+        assertEquals("07:40", recap.lastScanTime)
+        assertEquals("07:25", recap.avgScanTime)
+        assertEquals(10, recap.totalLateMinutes)
+        assertEquals(1, recap.hadirCount)
+        assertEquals(1, recap.telatCount)
     }
 }

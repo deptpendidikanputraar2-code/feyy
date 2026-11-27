@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CalendarMonth
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -76,6 +78,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.core.PdfService
 import com.example.data.ActiveUserSession
+import com.example.domain.AttendanceTimePolicy
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScheduleItem
 import com.example.domain.ExaminerAssignment
@@ -83,6 +86,8 @@ import com.example.domain.JuknisDocument
 import com.example.domain.OfficerAttendanceRecap
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
+import com.example.domain.StudentAttendanceRecord
+import com.example.domain.StudentItem
 import com.example.ui.components.InAppPdfViewerDialog
 import com.example.ui.components.OfficerQrCardDialog
 import com.example.ui.components.PumpaktabCard
@@ -102,6 +107,9 @@ fun OperasionalScreen(
     examSchedules: List<ExamScheduleItem>,
     examinerAssignments: List<ExaminerAssignment>,
     officerAttendance: List<OfficerAttendanceRecord>,
+    students: List<StudentItem> = emptyList(),
+    studentAttendance: List<StudentAttendanceRecord> = emptyList(),
+    attendanceTimePolicy: AttendanceTimePolicy = AttendanceTimePolicy(),
     juknisDocuments: List<JuknisDocument>,
     onSaveMuhafadzohLimit: (String, String, String, String, String, String) -> Unit,
     onDeleteMuhafadzohLimit: (String, String) -> Unit,
@@ -113,8 +121,14 @@ fun OperasionalScreen(
     onDeleteSchedule: (String) -> Unit,
     onSaveAssignment: (ExaminerAssignment) -> Unit,
     onDeleteAssignment: (String) -> Unit,
-    onRecordAttendance: (ExaminerAssignment, String, String, String, String) -> Unit,
+    onSaveAttendanceTimePolicy: (AttendanceTimePolicy) -> Unit = {},
+    onRecordAttendance: (ExaminerAssignment, String, String, String, String, String, Int) -> Unit,
     onMarkAllPresent: (List<ExaminerAssignment>, String) -> Unit,
+    onRecordStudentAttendance: (StudentItem, String, String, String, String, String, Int) -> Unit = { _, _, _, _, _, _, _ -> },
+    onRecordStudentAttendanceBatch: (List<StudentItem>, String, String, String, String, String, Int) -> Unit = { _, _, _, _, _, _, _ -> },
+    onMarkAllStudentsPresent: (List<StudentItem>, String, String) -> Unit = { _, _, _ -> },
+    onExportStudentBarcodeCardsPdf: (List<StudentItem>, (File) -> Unit) -> Unit = { _, _ -> },
+    onExportStudentAttendanceRecapPdf: (String, String, String, (File) -> Unit) -> Unit = { _, _, _, _ -> },
     onUploadJuknisPdf: (Uri, String, String, String, String, String) -> Unit,
     onDeleteJuknisDocument: (JuknisDocument) -> Unit,
     onOpenOrDownloadJuknis: (JuknisDocument, (File) -> Unit) -> Unit,
@@ -186,23 +200,78 @@ fun OperasionalScreen(
                     }
                 }
             )
-            2 -> AbsensiTabContent(
-                assignments = examinerAssignments,
-                records = officerAttendance,
-                canRecord = canRecordAttendance,
-                onRecordAttendance = onRecordAttendance,
-                onMarkAllPresent = onMarkAllPresent,
-                onExportRecapPdf = { phaseFilter, roleFilter ->
-                    onExportAttendanceRecapPdf(phaseFilter, roleFilter) { file ->
-                        viewerPayload = Triple("Rekap Kehadiran Petugas", file, file.name)
+            2 -> {
+                var absensiTarget by remember { mutableStateOf("santri") } // "santri" | "petugas"
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = absensiTarget == "santri",
+                            onClick = { absensiTarget = "santri" },
+                            leadingIcon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Absensi Santri (${students.size})", maxLines = 1) },
+                            modifier = Modifier.weight(1f).testTag("absensi_target_santri")
+                        )
+                        FilterChip(
+                            selected = absensiTarget == "petugas",
+                            onClick = { absensiTarget = "petugas" },
+                            leadingIcon = { Icon(Icons.Default.Badge, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Petugas (${examinerAssignments.size})", maxLines = 1) },
+                            modifier = Modifier.weight(1f).testTag("absensi_target_petugas")
+                        )
                     }
-                },
-                onExportQrCardsPdf = { list ->
-                    onExportOfficerQrCardsPdf(list) { file ->
-                        viewerPayload = Triple("Kartu QR Petugas PUMPAKTAB", file, file.name)
+
+                    val isAdminUser = session.role.equals("Admin", ignoreCase = true)
+                    if (absensiTarget == "santri") {
+                        StudentAttendanceSection(
+                            students = students,
+                            records = studentAttendance,
+                            attendanceTimePolicy = attendanceTimePolicy,
+                            isAdmin = isAdminUser,
+                            canRecord = canRecordAttendance,
+                            onSaveTimePolicy = onSaveAttendanceTimePolicy,
+                            onRecordSingle = onRecordStudentAttendance,
+                            onRecordBatch = onRecordStudentAttendanceBatch,
+                            onMarkAllPresent = onMarkAllStudentsPresent,
+                            onExportBarcodeCardsPdf = { list ->
+                                onExportStudentBarcodeCardsPdf(list) { file ->
+                                    viewerPayload = Triple("Kartu Barcode Santri PUMPAKTAB", file, file.name)
+                                }
+                            },
+                            onExportRecapPdf = { ph, cls, gen ->
+                                onExportStudentAttendanceRecapPdf(ph, cls, gen) { file ->
+                                    viewerPayload = Triple("Rekap Absensi Santri", file, file.name)
+                                }
+                            }
+                        )
+                    } else {
+                        AbsensiTabContent(
+                            assignments = examinerAssignments,
+                            records = officerAttendance,
+                            attendanceTimePolicy = attendanceTimePolicy,
+                            isAdmin = isAdminUser,
+                            canRecord = canRecordAttendance,
+                            onSaveTimePolicy = onSaveAttendanceTimePolicy,
+                            onRecordAttendance = onRecordAttendance,
+                            onMarkAllPresent = onMarkAllPresent,
+                            onExportRecapPdf = { phaseFilter, roleFilter ->
+                                onExportAttendanceRecapPdf(phaseFilter, roleFilter) { file ->
+                                    viewerPayload = Triple("Rekap Kehadiran Petugas", file, file.name)
+                                }
+                            },
+                            onExportQrCardsPdf = { list ->
+                                onExportOfficerQrCardsPdf(list) { file ->
+                                    viewerPayload = Triple("Kartu QR Petugas PUMPAKTAB", file, file.name)
+                                }
+                            }
+                        )
                     }
                 }
-            )
+            }
             3 -> JuknisTabContent(
                 documents = juknisDocuments,
                 canManage = canManageMaster,
@@ -676,8 +745,11 @@ private fun PetugasTabContent(
 private fun AbsensiTabContent(
     assignments: List<ExaminerAssignment>,
     records: List<OfficerAttendanceRecord>,
+    attendanceTimePolicy: AttendanceTimePolicy,
+    isAdmin: Boolean,
     canRecord: Boolean,
-    onRecordAttendance: (ExaminerAssignment, String, String, String, String) -> Unit,
+    onSaveTimePolicy: (AttendanceTimePolicy) -> Unit,
+    onRecordAttendance: (ExaminerAssignment, String, String, String, String, String, Int) -> Unit,
     onMarkAllPresent: (List<ExaminerAssignment>, String) -> Unit,
     onExportRecapPdf: (String, String) -> Unit,
     onExportQrCardsPdf: (List<ExaminerAssignment>) -> Unit
@@ -691,6 +763,7 @@ private fun AbsensiTabContent(
     var roleFilter by remember { mutableStateOf("Semua") }
     var badalPromptTarget by remember { mutableStateOf<Pair<ExaminerAssignment, OfficerAttendanceRecord?>?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
+    var showPolicyDialog by remember { mutableStateOf(false) }
     var qrPreviewTarget by remember { mutableStateOf<ExaminerAssignment?>(null) }
 
     val filteredAssignments = remember(assignments, phaseFilter, roleFilter) {
@@ -713,13 +786,62 @@ private fun AbsensiTabContent(
             PumpaktabCard(accentBorderColor = semantic.success.copy(alpha = 0.4f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.HowToReg, contentDescription = null, tint = semantic.success)
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Absensi & Rekap Kehadiran Petugas", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            "Catat kehadiran Penyimak, Korektor & Badal beserta rekap total",
+                            "Scan QR otomatis catat waktu & deteksi telat petugas",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (attendanceTimePolicy.autoDetectLate) semantic.warning.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, if (attendanceTimePolicy.autoDetectLate) semantic.warning.copy(alpha = 0.38f) else semantic.cardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Schedule, contentDescription = null, tint = semantic.warning, modifier = Modifier.size(18.dp))
+                            Column {
+                                Text(
+                                    if (attendanceTimePolicy.autoDetectLate) {
+                                        "Batas Tepat Waktu Petugas: ${attendanceTimePolicy.officerLateCutoff}"
+                                    } else {
+                                        "Deteksi Telat Otomatis: Nonaktif"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "Waktu scan QR tercatat otomatis ke rekap petugas",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (isAdmin) {
+                            OutlinedButton(
+                                onClick = { showPolicyDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Atur", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -831,10 +953,14 @@ private fun AbsensiTabContent(
                         OutlinedButton(
                             onClick = {
                                 val sb = StringBuilder("*REKAP KEHADIRAN PETUGAS PUMPAKTAB*\n")
-                                sb.append("Filter: $phaseFilter | $roleFilter\n\n")
+                                sb.append("Filter: $phaseFilter | $roleFilter | Batas Tepat Waktu: ${attendanceTimePolicy.officerLateCutoff}\n\n")
                                 recaps.forEachIndexed { idx, r ->
+                                    val timeInfo = buildString {
+                                        if (r.lastScanTime.isNotBlank()) append(" | Jam: ${r.lastScanTime}")
+                                        if (r.totalLateMinutes > 0) append(" | Telat ${r.totalLateMinutes} mnt")
+                                    }
                                     sb.append("${idx + 1}. *${r.officerName}* (${r.dutyRoles.joinToString("/")})\n")
-                                    sb.append("   Hadir: ${r.hadirCount} | Izin: ${r.izinCount} | Sakit: ${r.sakitCount} | Alpha: ${r.alphaCount} | Tugas Badal: ${r.servedAsBadalCount}x (${r.attendanceRatePercent}%)\n")
+                                    sb.append("   Hadir: ${r.hadirCount} | Telat: ${r.telatCount} | Izin: ${r.izinCount} | Sakit: ${r.sakitCount} | Alpha: ${r.alphaCount} | Badal: ${r.servedAsBadalCount}x (${r.attendanceRatePercent}%)$timeInfo\n")
                                 }
                                 copyToClipboard(context, "Rekap Kehadiran", sb.toString(), "Rekap kehadiran petugas disalin ke Clipboard!")
                             },
@@ -900,6 +1026,7 @@ private fun AbsensiTabContent(
                                     val curStatus = existingRec?.status ?: "Belum"
                                     val stColor = when (curStatus) {
                                         "Hadir" -> semantic.success
+                                        "Telat" -> semantic.warning
                                         "Izin", "Sakit" -> semantic.info
                                         "Badal" -> semantic.warning
                                         "Alpha" -> semantic.danger
@@ -917,13 +1044,45 @@ private fun AbsensiTabContent(
                                 }
                             }
 
-                            if (existingRec?.notes?.contains("Scan QR", ignoreCase = true) == true) {
-                                Text(
-                                    "Tercatat via ${existingRec.notes}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = semantic.success,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                            if (existingRec != null && (existingRec.scanTimeText.isNotBlank() || existingRec.notes.isNotBlank())) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (existingRec.scanTimeText.isNotBlank()) {
+                                        val isLateRec = existingRec.status.equals("Telat", true) || existingRec.lateMinutes > 0
+                                        val badgeColor = if (isLateRec) semantic.warning else semantic.success
+                                        Surface(color = badgeColor.copy(alpha = 0.14f), shape = RoundedCornerShape(8.dp)) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(Icons.Default.AccessTime, contentDescription = null, tint = badgeColor, modifier = Modifier.size(13.dp))
+                                                Text(
+                                                    text = buildString {
+                                                        append(existingRec.scanTimeText.take(5))
+                                                        if (existingRec.lateMinutes > 0) append(" (+${existingRec.lateMinutes}m)")
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = badgeColor,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (existingRec.notes.isNotBlank()) {
+                                        Text(
+                                            existingRec.notes,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
                             }
 
                             if (!existingRec?.substituteName.isNullOrBlank()) {
@@ -937,7 +1096,7 @@ private fun AbsensiTabContent(
 
                             if (canRecord) {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    listOf("Hadir", "Izin", "Sakit", "Alpha", "Badal").forEach { st ->
+                                    listOf("Hadir", "Telat", "Izin", "Sakit", "Alpha", "Badal").forEach { st ->
                                         val selected = existingRec?.status == st
                                         FilterChip(
                                             selected = selected,
@@ -945,7 +1104,12 @@ private fun AbsensiTabContent(
                                                 if (st == "Badal") {
                                                     badalPromptTarget = a to existingRec
                                                 } else {
-                                                    onRecordAttendance(a, sessionDate, st, "", "")
+                                                    val nowStr = SimpleDateFormat("HH:mm:ss", Locale("id", "ID")).format(Date())
+                                                    val scanT = if (st == "Hadir" || st == "Telat") nowStr else ""
+                                                    val lateM = if (st == "Telat") {
+                                                        OperationalAnalyticsEngine.computeLateMinutes(nowStr, attendanceTimePolicy.officerLateCutoff)
+                                                    } else 0
+                                                    onRecordAttendance(a, sessionDate, st, "", "", scanT, lateM)
                                                 }
                                             },
                                             label = { Text(st, style = MaterialTheme.typography.labelSmall) }
@@ -1003,7 +1167,7 @@ private fun AbsensiTabContent(
                                 }
                                 Surface(color = semantic.success.copy(alpha = 0.16f), shape = RoundedCornerShape(8.dp)) {
                                     Text(
-                                        "${r.attendanceRatePercent}% (${r.hadirCount}/${r.totalSessions})",
+                                        "${r.attendanceRatePercent}% (${r.hadirCount + r.telatCount}/${r.totalSessions})",
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = semantic.success,
@@ -1013,10 +1177,40 @@ private fun AbsensiTabContent(
                             }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("Hadir: ${r.hadirCount}", style = MaterialTheme.typography.labelMedium, color = semantic.success)
+                                Text("Telat: ${r.telatCount}", style = MaterialTheme.typography.labelMedium, color = semantic.warning)
                                 Text("Izin: ${r.izinCount}", style = MaterialTheme.typography.labelMedium, color = semantic.info)
                                 Text("Sakit: ${r.sakitCount}", style = MaterialTheme.typography.labelMedium, color = semantic.info)
-                                Text("Alpha: ${r.alphaCount}", style = MaterialTheme.typography.labelMedium, color = semantic.danger)
                                 Text("Badal: ${r.servedAsBadalCount}x", style = MaterialTheme.typography.labelMedium, color = semantic.warning, fontWeight = FontWeight.Bold)
+                            }
+                            if (r.lastScanTime.isNotBlank() || r.totalLateMinutes > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Icon(Icons.Default.AccessTime, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
+                                        Text(
+                                            text = buildString {
+                                                if (r.lastScanTime.isNotBlank()) append("Jam Scan: ${r.lastScanTime}")
+                                                if (r.avgScanTime.isNotBlank() && r.totalSessions > 1) append(" • Avg: ${r.avgScanTime}")
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (r.totalLateMinutes > 0) {
+                                        Surface(color = semantic.warning.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp)) {
+                                            Text(
+                                                "Telat ${r.totalLateMinutes} mnt",
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = semantic.warning,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1033,7 +1227,7 @@ private fun AbsensiTabContent(
             initialNotes = badalTarget.second?.notes ?: "",
             onDismiss = { badalPromptTarget = null },
             onConfirm = { subName, note ->
-                onRecordAttendance(badalTarget.first, sessionDate, "Badal", subName, note)
+                onRecordAttendance(badalTarget.first, sessionDate, "Badal", subName, note, "", 0)
                 badalPromptTarget = null
             }
         )
@@ -1046,10 +1240,22 @@ private fun AbsensiTabContent(
             existingRecords = records,
             activePhaseFilter = phaseFilter,
             activeRoleFilter = roleFilter,
-            onAttendanceScanned = { assignment, qrNote ->
-                onRecordAttendance(assignment, sessionDate, "Hadir", "", qrNote)
+            attendanceTimePolicy = attendanceTimePolicy,
+            onAttendanceScanned = { assignment, status, scanTimeText, lateMinutes, qrNote ->
+                onRecordAttendance(assignment, sessionDate, status, "", qrNote, scanTimeText, lateMinutes)
             },
             onDismiss = { showQrScanner = false }
+        )
+    }
+
+    if (showPolicyDialog) {
+        AttendanceLatePolicyDialog(
+            initialPolicy = attendanceTimePolicy,
+            onDismiss = { showPolicyDialog = false },
+            onSave = { updated ->
+                onSaveTimePolicy(updated)
+                showPolicyDialog = false
+            }
         )
     }
 

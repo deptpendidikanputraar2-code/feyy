@@ -64,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +84,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.AppNotificationManager
@@ -148,6 +152,8 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
     val examSchedules by viewModel.examSchedules.collectAsStateWithLifecycle()
     val examinerAssignments by viewModel.examinerAssignments.collectAsStateWithLifecycle()
     val officerAttendance by viewModel.officerAttendance.collectAsStateWithLifecycle()
+    val studentAttendance by viewModel.studentAttendance.collectAsStateWithLifecycle()
+    val attendanceTimePolicy by viewModel.attendanceTimePolicy.collectAsStateWithLifecycle()
     val juknisDocuments by viewModel.juknisDocuments.collectAsStateWithLifecycle()
     val financeTransactions by viewModel.financeTransactions.collectAsStateWithLifecycle()
     val financeSummary by viewModel.financeSummary.collectAsStateWithLifecycle()
@@ -176,6 +182,17 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
         viewModel.uiMessage.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.syncIfStale()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     PumpaktabTheme(preset = themePreset) {
@@ -453,6 +470,9 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                             examSchedules = examSchedules,
                                             examinerAssignments = examinerAssignments,
                                             officerAttendance = officerAttendance,
+                                            students = students,
+                                            studentAttendance = studentAttendance,
+                                            attendanceTimePolicy = attendanceTimePolicy,
                                             juknisDocuments = juknisDocuments,
                                             onSaveMuhafadzohLimit = viewModel::saveMuhafadzohLimit,
                                             onDeleteMuhafadzohLimit = viewModel::deleteMuhafadzohLimit,
@@ -464,8 +484,25 @@ fun PumpaktabRoot(viewModel: MainViewModel = viewModel()) {
                                             onDeleteSchedule = viewModel::deleteExamSchedule,
                                             onSaveAssignment = viewModel::saveExaminerAssignment,
                                             onDeleteAssignment = viewModel::deleteExaminerAssignment,
+                                            onSaveAttendanceTimePolicy = viewModel::saveAttendanceTimePolicy,
                                             onRecordAttendance = viewModel::recordOfficerAttendance,
                                             onMarkAllPresent = viewModel::markAllOfficersPresent,
+                                            onRecordStudentAttendance = viewModel::recordStudentAttendance,
+                                            onRecordStudentAttendanceBatch = { batch, dt, ph, st, note, scanT, lateMin ->
+                                                viewModel.recordStudentAttendanceBatch(
+                                                    targetStudents = batch,
+                                                    sessionDate = dt,
+                                                    phase = ph,
+                                                    status = st,
+                                                    notes = note,
+                                                    scanTimeText = scanT,
+                                                    lateMinutes = lateMin,
+                                                    emitToast = false
+                                                )
+                                            },
+                                            onMarkAllStudentsPresent = viewModel::markAllStudentsPresent,
+                                            onExportStudentBarcodeCardsPdf = viewModel::exportStudentBarcodeCardsPdf,
+                                            onExportStudentAttendanceRecapPdf = viewModel::exportStudentAttendanceRecapPdf,
                                             onUploadJuknisPdf = viewModel::uploadJuknisPdf,
                                             onDeleteJuknisDocument = viewModel::deleteJuknisDocument,
                                             onOpenOrDownloadJuknis = viewModel::openOrDownloadJuknis,

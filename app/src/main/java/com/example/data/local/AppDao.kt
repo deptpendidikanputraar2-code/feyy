@@ -21,6 +21,9 @@ interface AppDao {
     @Query("DELETE FROM students")
     suspend fun clearStudents()
 
+    @Query("DELETE FROM students WHERE id = :id")
+    suspend fun deleteStudentById(id: String)
+
     // Exam Records
     @Query("SELECT * FROM exam_records")
     fun observeExamRecords(): Flow<List<ExamRecordEntity>>
@@ -34,6 +37,15 @@ interface AppDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertExamRecord(item: ExamRecordEntity)
 
+    @Query("UPDATE exam_records SET dirtySync = 0")
+    suspend fun clearAllExamDirtyFlags()
+
+    @Query("UPDATE exam_records SET dirtySync = 0 WHERE `key` = :key")
+    suspend fun clearExamDirtyFlag(key: String)
+
+    @Query("DELETE FROM exam_records WHERE `key` = :key")
+    suspend fun deleteExamRecordByKey(key: String)
+
     // Feed
     @Query("SELECT * FROM feed_posts ORDER BY createdAt DESC")
     fun observeFeedPosts(): Flow<List<FeedPostEntity>>
@@ -46,6 +58,9 @@ interface AppDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFeedPost(item: FeedPostEntity)
+
+    @Query("DELETE FROM feed_posts WHERE id = :id")
+    suspend fun deleteFeedPostById(id: String)
 
     // User Accounts (Encrypted passwords)
     @Query("SELECT * FROM user_accounts")
@@ -89,6 +104,9 @@ interface AppDao {
     @Query("UPDATE letter_archive SET status = :status WHERE id = :id")
     suspend fun updateLetterStatus(id: String, status: String)
 
+    @Query("DELETE FROM letter_archive WHERE id = :id")
+    suspend fun deleteLetterArchiveById(id: String)
+
     // Recipient Reminders
     @Query("SELECT * FROM recipient_reminders ORDER BY acknowledged ASC, nextReminderAt ASC")
     fun observeRecipientReminders(): Flow<List<RecipientReminderEntity>>
@@ -110,6 +128,9 @@ interface AppDao {
 
     @Query("SELECT COUNT(*) FROM recipient_reminders WHERE letterId = :letterId AND acknowledged = 0")
     suspend fun countUnacknowledgedForLetter(letterId: String): Int
+
+    @Query("DELETE FROM recipient_reminders WHERE id = :id")
+    suspend fun deleteRecipientReminderById(id: String)
 
     // Pending Sync Queue
     @Query("SELECT * FROM pending_sync ORDER BY createdAt ASC")

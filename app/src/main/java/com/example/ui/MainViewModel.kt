@@ -18,6 +18,7 @@ import com.example.data.local.PendingSyncEntity
 import com.example.data.local.RecipientReminderEntity
 import com.example.data.local.UserAccountEntity
 import com.example.data.local.UserPrefsState
+import com.example.domain.AttendanceTimePolicy
 import com.example.domain.CurriculumData
 import com.example.domain.ExamScheduleItem
 import com.example.domain.ExamScoreValue
@@ -30,6 +31,7 @@ import com.example.domain.LetterFormatConfig
 import com.example.domain.OfficerAttendanceRecap
 import com.example.domain.OfficerAttendanceRecord
 import com.example.domain.OperationalAnalyticsEngine
+import com.example.domain.StudentAttendanceRecord
 import com.example.domain.StudentItem
 import com.example.domain.TemplateLayoutConfig
 import com.example.ui.theme.AppThemePreset
@@ -165,6 +167,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val officerAttendance: StateFlow<List<OfficerAttendanceRecord>> =
         repo.officerAttendanceFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val studentAttendance: StateFlow<List<StudentAttendanceRecord>> =
+        repo.studentAttendanceFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val attendanceTimePolicy: StateFlow<AttendanceTimePolicy> =
+        repo.attendanceTimePolicyFlow.stateIn(viewModelScope, SharingStarted.Eagerly, AttendanceTimePolicy())
+
     val attendanceRecaps: StateFlow<List<OfficerAttendanceRecap>> = combine(
         examinerAssignments,
         officerAttendance
@@ -235,6 +243,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            userAccounts.collect { accounts ->
+                val cur = _activeSession.value ?: return@collect
+                val updated = accounts.firstOrNull { it.accountKey == cur.accountKey } ?: return@collect
+                if (updated.displayName != cur.displayName || updated.role != cur.role) {
+                    _activeSession.value = cur.copy(
+                        displayName = updated.displayName,
+                        role = updated.role
+                    )
+                }
+            }
+        }
         syncNow(showToast = false)
     }
 
@@ -245,6 +265,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiMessage.emit(report.message)
             }
             repo.checkAndDispatchDueReminders()
+        }
+    }
+
+    fun syncIfStale(minIntervalMs: Long = 15_000L) {
+        val elapsed = System.currentTimeMillis() - prefsState.value.lastSyncMillis
+        if (isOnline.value && !isSyncing.value && elapsed >= minIntervalMs) {
+            syncNow(showToast = false)
         }
     }
 
@@ -433,10 +460,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun savePenilaianBulk(phase: String, isTaftisy: Boolean, displayStudents: List<StudentItem>) {
         viewModelScope.launch {
+            val savedIds = displayStudents.map { it.id }.toSet()
             val msg = if (isTaftisy) {
-                repo.saveTaftisyBulk(phase, displayStudents, checksMap.value[phase].orEmpty())
+                val res = repo.saveTaftisyBulk(phase, displayStudents, checksMap.value[phase].orEmpty())
+                val nextDrafts = _draftChecks.value.toMutableMap()
+                val phaseMap = nextDrafts[phase]?.toMutableMap()
+                if (phaseMap != null) {
+                    savedIds.forEach { phaseMap.remove(it) }
+                    if (phaseMap.isEmpty()) nextDrafts.remove(phase) else nextDrafts[phase] = phaseMap
+                    _draftChecks.value = nextDrafts
+                }
+                res
             } else {
-                repo.saveMuhafadzohBulk(phase, displayStudents, scoresMap.value[phase].orEmpty())
+                val res = repo.saveMuhafadzohBulk(phase, displayStudents, scoresMap.value[phase].orEmpty())
+                val nextDrafts = _draftScores.value.toMutableMap()
+                val phaseMap = nextDrafts[phase]?.toMutableMap()
+                if (phaseMap != null) {
+                    savedIds.forEach { phaseMap.remove(it) }
+                    if (phaseMap.isEmpty()) nextDrafts.remove(phase) else nextDrafts[phase] = phaseMap
+                    _draftScores.value = nextDrafts
+                }
+                res
             }
             _uiMessage.emit(msg)
         }
@@ -845,15 +889,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveAttendanceTimePolicy(policy: AttendanceTimePolicy) {
+        val role = _activeSession.value?.role.orEmpty()
+        if (!role.equals("Admin", ignoreCase = true)) {
+            viewModelScope.launch {
+                _uiMessage.emit("Hanya Admin yang dapat mengubah batas waktu telat.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            val normalized = AttendanceTimePolicy(
+                autoDetectLate = policy.autoDetectLate,
+                studentLateCutoff = OperationalAnalyticsEngine.normalizeCutoffTime(policy.studentLateCutoff, "07:30"),
+                officerLateCutoff = OperationalAnalyticsEngine.normalizeCutoffTime(policy.officerLateCutoff, "07:15")
+            )
+            val sent = repo.saveAttendanceTimePolicy(normalized)
+            val statusTxt = if (normalized.autoDetectLate) {
+                val syncTag = if (sent) "tersinkron ke Sheets" else "disimpan offline"
+                "Batas telat aktif ($syncTag): Santri ${normalized.studentLateCutoff} • Petugas ${normalized.officerLateCutoff}"
+            } else {
+                if (sent) "Deteksi telat otomatis dinonaktifkan & disinkronkan."
+                else "Deteksi telat otomatis dinonaktifkan (offline)."
+            }
+            _uiMessage.emit(statusTxt)
+        }
+    }
+
     fun recordOfficerAttendance(
         assignment: ExaminerAssignment,
         sessionDate: String,
         status: String,
         substituteName: String,
-        notes: String
+        notes: String,
+        scanTimeText: String = "",
+        lateMinutes: Int = 0
     ) {
         val recorder = _activeSession.value?.displayName ?: "Panitia"
         viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val resolvedTime = scanTimeText.trim().ifBlank {
+                if (status.equals("Hadir", true) || status.equals("Telat", true)) {
+                    java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("id", "ID")).format(java.util.Date(now))
+                } else ""
+            }
             val cleanDate = sessionDate.trim()
             val stableId = "abs_${assignment.id}_${cleanDate.replace(Regex("[^A-Za-z0-9]"), "_")}"
             val record = OfficerAttendanceRecord(
@@ -869,8 +947,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 status = status,
                 substituteName = substituteName.trim(),
                 notes = notes.trim(),
+                scanTimeText = resolvedTime,
+                lateMinutes = lateMinutes.coerceAtLeast(0),
                 recordedBy = recorder,
-                recordedAt = System.currentTimeMillis()
+                recordedAt = now
             )
             val sent = repo.saveOfficerAttendance(record)
             _uiMessage.emit(
@@ -971,10 +1051,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     phaseFilter = phaseFilter,
                     roleFilter = roleFilter
                 )
+                val policy = attendanceTimePolicy.value
                 val file = PdfService.generateAttendanceRecapPdf(
                     context = appContext,
                     title = "Rekap Kehadiran Penyimak, Korektor & Badal",
-                    subtitle = "Fase: $phaseFilter • Peran: $roleFilter",
+                    subtitle = "Fase: $phaseFilter • Peran: $roleFilter • Batas Telat: ${policy.officerLateCutoff}",
                     recaps = filteredRecaps,
                     records = officerAttendance.value,
                     blangkoLogoPath = prefsState.value.blangkoLogoPath
@@ -999,6 +1080,137 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiMessage.emit("PDF Kartu QR Petugas siap (${assignments.size} kartu)")
             }.onFailure {
                 _uiMessage.emit("Gagal membuat PDF Kartu QR: ${it.message}")
+            }
+        }
+    }
+
+    fun recordStudentAttendance(
+        student: StudentItem,
+        sessionDate: String,
+        phase: String,
+        status: String,
+        notes: String = "",
+        scanTimeText: String = "",
+        lateMinutes: Int = 0
+    ) {
+        recordStudentAttendanceBatch(
+            targetStudents = listOf(student),
+            sessionDate = sessionDate,
+            phase = phase,
+            status = status,
+            notes = notes,
+            scanTimeText = scanTimeText,
+            lateMinutes = lateMinutes,
+            emitToast = true
+        )
+    }
+
+    fun recordStudentAttendanceBatch(
+        targetStudents: List<StudentItem>,
+        sessionDate: String,
+        phase: String,
+        status: String,
+        notes: String = "",
+        scanTimeText: String = "",
+        lateMinutes: Int = 0,
+        emitToast: Boolean = false
+    ) {
+        if (targetStudents.isEmpty()) return
+        val recorder = _activeSession.value?.displayName ?: "Panitia"
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val resolvedTime = scanTimeText.trim().ifBlank {
+                if (status.equals("Hadir", true) || status.equals("Telat", true)) {
+                    java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("id", "ID")).format(java.util.Date(now))
+                } else ""
+            }
+            val cleanDate = sessionDate.trim()
+            val cleanPhase = phase.trim()
+            val dateSlug = cleanDate.replace(Regex("[^A-Za-z0-9]"), "_")
+            val records = targetStudents.map { st ->
+                StudentAttendanceRecord(
+                    id = "abs_s_${st.id}_${cleanPhase}_$dateSlug",
+                    studentId = st.id,
+                    studentName = st.name,
+                    classId = st.classId,
+                    gender = st.gender,
+                    sessionDate = cleanDate,
+                    phase = cleanPhase,
+                    status = status,
+                    notes = notes.trim(),
+                    scanTimeText = resolvedTime,
+                    lateMinutes = lateMinutes.coerceAtLeast(0),
+                    recordedBy = recorder,
+                    recordedAt = now
+                )
+            }
+            val sent = repo.saveStudentAttendanceBatch(records)
+            if (emitToast) {
+                val syncTag = if (sent) "tersinkron" else "offline"
+                val label = if (targetStudents.size == 1) {
+                    "Absensi ${targetStudents.first().name}: $status tercatat ($syncTag)!"
+                } else {
+                    "${targetStudents.size} santri tercatat $status ($syncTag)!"
+                }
+                _uiMessage.emit(label)
+            }
+        }
+    }
+
+    fun markAllStudentsPresent(targetStudents: List<StudentItem>, sessionDate: String, phase: String) {
+        val recorder = _activeSession.value?.displayName ?: "Panitia"
+        viewModelScope.launch {
+            val sent = repo.markAllStudentsPresent(targetStudents, sessionDate, phase, recorder)
+            _uiMessage.emit(
+                if (sent) "${targetStudents.size} santri ditandai Hadir & disinkronkan!"
+                else "${targetStudents.size} santri ditandai Hadir (offline)."
+            )
+        }
+    }
+
+    fun exportStudentBarcodeCardsPdf(targetStudents: List<StudentItem>, onReady: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val file = PdfService.generateStudentBarcodeCardsPdf(
+                    context = appContext,
+                    students = targetStudents,
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                )
+                launch(Dispatchers.Main) { onReady(file) }
+                _uiMessage.emit("PDF Kartu Barcode Santri siap (${targetStudents.size} kartu)")
+            }.onFailure {
+                _uiMessage.emit("Gagal membuat PDF Kartu Barcode Santri: ${it.message}")
+            }
+        }
+    }
+
+    fun exportStudentAttendanceRecapPdf(
+        phaseFilter: String,
+        classFilter: String,
+        genderFilter: String,
+        onReady: (File) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val recaps = OperationalAnalyticsEngine.computeStudentAttendanceRecaps(
+                    students = students.value,
+                    records = studentAttendance.value,
+                    phaseFilter = phaseFilter,
+                    classFilter = classFilter,
+                    genderFilter = genderFilter
+                )
+                val policy = attendanceTimePolicy.value
+                val file = PdfService.generateStudentAttendanceRecapPdf(
+                    context = appContext,
+                    title = "Rekap Kehadiran Santri PUMPAKTAB",
+                    subtitle = "Fase: $phaseFilter • Kelas: $classFilter • Gender: $genderFilter • Batas Telat: ${policy.studentLateCutoff}",
+                    recaps = recaps,
+                    blangkoLogoPath = prefsState.value.blangkoLogoPath
+                )
+                launch(Dispatchers.Main) { onReady(file) }
+                _uiMessage.emit("PDF Rekap Absensi Santri siap: ${file.name}")
+            }.onFailure {
+                _uiMessage.emit("Gagal membuat PDF Rekap Santri: ${it.message}")
             }
         }
     }

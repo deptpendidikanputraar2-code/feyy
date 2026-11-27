@@ -33,6 +33,7 @@ data class UserPrefsState(
     val examinerAssignmentsJson: String = "[]",
     val officerAttendanceJson: String = "[]",
     val studentAttendanceJson: String = "[]",
+    val attendanceTimePolicyJson: String = "",
     val juknisDocumentsJson: String = "[]",
     val templateConfigsJson: String = "{}",
     val financeTransactionsJson: String = "[]"
@@ -58,6 +59,7 @@ class SettingsPreferences(private val context: Context) {
         val EXAMINER_ASSIGNMENTS_JSON = stringPreferencesKey("examiner_assignments_json")
         val OFFICER_ATTENDANCE_JSON = stringPreferencesKey("officer_attendance_json")
         val STUDENT_ATTENDANCE_JSON = stringPreferencesKey("student_attendance_json")
+        val ATTENDANCE_TIME_POLICY_JSON = stringPreferencesKey("attendance_time_policy_json")
         val JUKNIS_DOCUMENTS_JSON = stringPreferencesKey("juknis_documents_json")
         val TEMPLATE_CONFIGS_JSON = stringPreferencesKey("template_configs_json")
         val FINANCE_TRANSACTIONS_JSON = stringPreferencesKey("finance_transactions_json")
@@ -83,6 +85,7 @@ class SettingsPreferences(private val context: Context) {
             examinerAssignmentsJson = prefs[Keys.EXAMINER_ASSIGNMENTS_JSON] ?: "[]",
             officerAttendanceJson = prefs[Keys.OFFICER_ATTENDANCE_JSON] ?: "[]",
             studentAttendanceJson = prefs[Keys.STUDENT_ATTENDANCE_JSON] ?: "[]",
+            attendanceTimePolicyJson = prefs[Keys.ATTENDANCE_TIME_POLICY_JSON] ?: "",
             juknisDocumentsJson = prefs[Keys.JUKNIS_DOCUMENTS_JSON] ?: "[]",
             templateConfigsJson = prefs[Keys.TEMPLATE_CONFIGS_JSON] ?: "{}",
             financeTransactionsJson = prefs[Keys.FINANCE_TRANSACTIONS_JSON] ?: "[]"
@@ -198,6 +201,10 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setStudentAttendanceJson(json: String) {
         context.dataStore.edit { it[Keys.STUDENT_ATTENDANCE_JSON] = json }
+    }
+
+    suspend fun setAttendanceTimePolicyJson(json: String) {
+        context.dataStore.edit { it[Keys.ATTENDANCE_TIME_POLICY_JSON] = json }
     }
 
     suspend fun setJuknisDocumentsJson(json: String) {

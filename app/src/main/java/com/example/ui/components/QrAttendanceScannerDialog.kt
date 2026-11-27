@@ -2,17 +2,10 @@ package com.example.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.media.AudioManager
-import android.media.ToneGenerator
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.mlkit.vision.MlKitAnalyzer
-import androidx.camera.view.CameraController
-import androidx.camera.view.LifecycleCameraController
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -36,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -44,6 +38,7 @@ import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,7 +54,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,27 +68,25 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.core.AttendanceFeedbackEngine
 import com.example.core.QrAttendanceManager
 import com.example.core.QrResolveResult
+import com.example.core.ScanFeedbackType
+import com.example.domain.AttendanceTimePolicy
 import com.example.domain.ExaminerAssignment
 import com.example.domain.OfficerAttendanceRecord
+import com.example.domain.OperationalAnalyticsEngine
 import com.example.ui.theme.LocalPumpaktabColors
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -104,6 +96,8 @@ private data class QrScanBannerState(
     val isDuplicate: Boolean = false,
     val title: String,
     val subtitle: String,
+    val initials: String = "PT",
+    val accentColor: Color = Color(0xFF34D399),
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -114,12 +108,16 @@ fun QrAttendanceScannerDialog(
     existingRecords: List<OfficerAttendanceRecord>,
     activePhaseFilter: String,
     activeRoleFilter: String,
-    onAttendanceScanned: (assignment: ExaminerAssignment, qrNote: String) -> Unit,
+    attendanceTimePolicy: AttendanceTimePolicy = AttendanceTimePolicy(),
+    onAttendanceScanned: (assignment: ExaminerAssignment, status: String, scanTimeText: String, lateMinutes: Int, qrNote: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val semantic = LocalPumpaktabColors.current
+    val feedbackEngine = remember(context) { AttendanceFeedbackEngine(context) }
+    DisposableEffect(feedbackEngine) {
+        onDispose { feedbackEngine.release() }
+    }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -141,13 +139,23 @@ fun QrAttendanceScannerDialog(
     }
 
     var torchEnabled by remember { mutableStateOf(false) }
+    var useFrontCamera by remember { mutableStateOf(false) }
+    var voiceEnabled by remember { mutableStateOf(true) }
     var continuousMode by remember { mutableStateOf(true) }
+    var liveClockText by remember {
+        mutableStateOf(SimpleDateFormat("HH:mm:ss", Locale("id", "ID")).format(Date()))
+    }
+    LaunchedEffect(Unit) {
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale("id", "ID"))
+        while (true) {
+            liveClockText = fmt.format(Date())
+            delay(1000L)
+        }
+    }
     var lastBanner by remember { mutableStateOf<QrScanBannerState?>(null) }
     var ambiguousMatches by remember { mutableStateOf<QrResolveResult.MultipleMatches?>(null) }
-    val scannedInSession = remember { mutableStateListOf<ExaminerAssignment>() }
-
-    var lastRawValue by remember { mutableStateOf("") }
-    var lastRawTimeMs by remember { mutableLongStateOf(0L) }
+    val scannedInSession = remember { mutableStateListOf<Triple<ExaminerAssignment, String, String>>() } // assignment, timeHHmm, status
+    val perCodeCooldown = remember { mutableMapOf<String, Long>() }
 
     val latestAssignments by rememberUpdatedState(assignments)
     val latestRecords by rememberUpdatedState(existingRecords)
@@ -155,78 +163,188 @@ fun QrAttendanceScannerDialog(
     val latestRole by rememberUpdatedState(activeRoleFilter)
     val latestSessionDate by rememberUpdatedState(sessionDate)
     val latestContinuous by rememberUpdatedState(continuousMode)
+    val latestVoice by rememberUpdatedState(voiceEnabled)
+    val latestPolicy by rememberUpdatedState(attendanceTimePolicy)
+
+    fun isOfficerRecorded(assignmentId: String): Boolean {
+        return latestRecords.any {
+            it.assignmentId == assignmentId &&
+                it.sessionDate.equals(latestSessionDate.trim(), ignoreCase = true) &&
+                (it.status.equals("Hadir", ignoreCase = true) || it.status.equals("Telat", ignoreCase = true))
+        } || scannedInSession.any { it.first.id == assignmentId }
+    }
 
     fun processMatchedAssignment(matched: ExaminerAssignment) {
-        val alreadyHadir = latestRecords.any {
-            it.assignmentId == matched.id &&
-                it.sessionDate.equals(latestSessionDate.trim(), ignoreCase = true) &&
-                it.status.equals("Hadir", ignoreCase = true)
-        } || scannedInSession.any { it.id == matched.id }
-
-        val timeText = SimpleDateFormat("HH:mm", Locale("id", "ID")).format(Date())
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        runCatching {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75)
-            tone.startTone(ToneGenerator.TONE_PROP_ACK, 160)
-        }
+        val alreadyHadir = isOfficerRecorded(matched.id)
+        val timeText = SimpleDateFormat("HH:mm:ss", Locale("id", "ID")).format(Date())
+        val shortTime = timeText.take(5)
+        val accent = Color(QrAttendanceManager.distinctAccentColorInt(matched.id))
 
         if (alreadyHadir) {
+            feedbackEngine.trigger(
+                type = ScanFeedbackType.DUPLICATE,
+                personKey = matched.id,
+                spokenText = "${matched.officerName}, sudah absen",
+                voiceEnabled = latestVoice
+            )
             lastBanner = QrScanBannerState(
                 isSuccess = true,
                 isDuplicate = true,
-                title = "${matched.officerName} sudah tercatat HADIR",
-                subtitle = "${matched.dutyRole} • ${matched.classOrRegu} • ${matched.phase.uppercase()}"
+                title = "${matched.officerName} sudah tercatat absen",
+                subtitle = "${matched.dutyRole} • ${matched.classOrRegu} • ${matched.phase.uppercase()}",
+                initials = QrAttendanceManager.personInitials(matched.officerName),
+                accentColor = Color(0xFF38BDF8)
             )
             return
         }
 
-        onAttendanceScanned(matched, "Scan QR pukul $timeText")
-        scannedInSession.add(0, matched)
+        val (effectiveStatus, lateMin) = OperationalAnalyticsEngine.evaluateScanAttendanceTime(
+            scanTimeText = timeText,
+            cutoffTime = latestPolicy.officerLateCutoff,
+            autoDetectLate = latestPolicy.autoDetectLate
+        )
+        val isLate = effectiveStatus == "Telat"
+        val noteText = if (isLate && lateMin > 0) {
+            "Scan QR pukul $timeText (Telat $lateMin mnt)"
+        } else {
+            "Scan QR pukul $timeText (Tepat waktu)"
+        }
+        onAttendanceScanned(matched, effectiveStatus, timeText, lateMin, noteText)
+        scannedInSession.add(0, Triple(matched, shortTime, effectiveStatus))
+        val spoken = if (isLate && lateMin > 0) {
+            "${matched.officerName}, ${matched.dutyRole}, terlambat $lateMin menit"
+        } else {
+            "${matched.officerName}, ${matched.dutyRole}, hadir pukul $shortTime"
+        }
+        feedbackEngine.trigger(
+            type = ScanFeedbackType.NEW_SINGLE,
+            personKey = matched.id,
+            spokenText = spoken,
+            voiceEnabled = latestVoice
+        )
         lastBanner = QrScanBannerState(
             isSuccess = true,
             isDuplicate = false,
-            title = "${matched.officerName} tercatat HADIR!",
-            subtitle = "${matched.dutyRole} • ${matched.classOrRegu} • Pukul $timeText"
+            title = if (isLate) "${matched.officerName} • TELAT (+${lateMin}m)" else "${matched.officerName} • HADIR ($shortTime)",
+            subtitle = "${matched.dutyRole} • ${matched.classOrRegu} • Pukul $timeText • Batas ${latestPolicy.officerLateCutoff}",
+            initials = QrAttendanceManager.personInitials(matched.officerName),
+            accentColor = if (isLate) Color(0xFFF59E0B) else accent
         )
         if (!latestContinuous) {
             onDismiss()
         }
     }
 
-    fun handleRawQr(raw: String) {
+    fun handleDetectedBatch(detected: List<RawDetectedBarcode>) {
+        if (detected.isEmpty()) return
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (raw == lastRawValue && (nowElapsed - lastRawTimeMs) < 2400L) {
-            return
-        }
-        lastRawValue = raw
-        lastRawTimeMs = nowElapsed
+        val working = if (latestContinuous) detected else detected.take(1)
+        val newlyMatched = mutableListOf<ExaminerAssignment>()
 
-        when (val result = QrAttendanceManager.resolveScannedQr(
-            rawText = raw,
-            assignments = latestAssignments,
-            activePhaseFilter = latestPhase,
-            activeRoleFilter = latestRole
-        )) {
-            is QrResolveResult.Matched -> {
-                ambiguousMatches = null
-                processMatchedAssignment(result.assignment)
+        for (item in working) {
+            val raw = item.rawValue.trim()
+            if (raw.isBlank()) continue
+            val lastSeen = perCodeCooldown[raw] ?: 0L
+            if ((nowElapsed - lastSeen) < 3000L) continue
+            perCodeCooldown[raw] = nowElapsed
+
+            when (val result = QrAttendanceManager.resolveScannedQr(
+                rawText = raw,
+                assignments = latestAssignments,
+                activePhaseFilter = latestPhase,
+                activeRoleFilter = latestRole
+            )) {
+                is QrResolveResult.Matched -> {
+                    val m = result.assignment
+                    val alreadyHadir = isOfficerRecorded(m.id) || newlyMatched.any { it.id == m.id }
+
+                    if (alreadyHadir) {
+                        if (newlyMatched.isEmpty()) {
+                            processMatchedAssignment(m)
+                        }
+                    } else {
+                        newlyMatched.add(m)
+                    }
+                }
+                is QrResolveResult.MultipleMatches -> {
+                    if (newlyMatched.isEmpty()) {
+                        feedbackEngine.trigger(
+                            type = ScanFeedbackType.AMBIGUOUS,
+                            spokenText = "Pilih tugas untuk ${result.officerName}",
+                            voiceEnabled = latestVoice
+                        )
+                        ambiguousMatches = result
+                        lastBanner = QrScanBannerState(
+                            isSuccess = false,
+                            title = "Pilih tugas untuk ${result.officerName}",
+                            subtitle = "Ditemukan ${result.candidates.size} jadwal tugas yang cocok",
+                            initials = QrAttendanceManager.personInitials(result.officerName),
+                            accentColor = Color(0xFFF59E0B)
+                        )
+                    }
+                }
+                is QrResolveResult.NotFound -> {
+                    if (newlyMatched.isEmpty()) {
+                        feedbackEngine.trigger(
+                            type = ScanFeedbackType.ERROR,
+                            spokenText = "QR tidak terdaftar",
+                            voiceEnabled = latestVoice
+                        )
+                        lastBanner = QrScanBannerState(
+                            isSuccess = false,
+                            title = "QR Tidak Cocok",
+                            subtitle = result.reason,
+                            initials = "!",
+                            accentColor = Color(0xFFEF4444)
+                        )
+                    }
+                }
             }
-            is QrResolveResult.MultipleMatches -> {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                ambiguousMatches = result
-                lastBanner = QrScanBannerState(
-                    isSuccess = false,
-                    title = "Pilih tugas untuk ${result.officerName}",
-                    subtitle = "Ditemukan ${result.candidates.size} jadwal tugas yang cocok"
-                )
+        }
+
+        if (newlyMatched.size == 1) {
+            ambiguousMatches = null
+            processMatchedAssignment(newlyMatched.first())
+        } else if (newlyMatched.size > 1) {
+            ambiguousMatches = null
+            val timeText = SimpleDateFormat("HH:mm:ss", Locale("id", "ID")).format(Date())
+            val shortTime = timeText.take(5)
+            val (effectiveStatus, lateMin) = OperationalAnalyticsEngine.evaluateScanAttendanceTime(
+                scanTimeText = timeText,
+                cutoffTime = latestPolicy.officerLateCutoff,
+                autoDetectLate = latestPolicy.autoDetectLate
+            )
+            val isLate = effectiveStatus == "Telat"
+            val noteText = if (isLate && lateMin > 0) {
+                "Scan Multi-QR pukul $timeText (Telat $lateMin mnt)"
+            } else {
+                "Scan Multi-QR pukul $timeText (Tepat waktu)"
             }
-            is QrResolveResult.NotFound -> {
-                lastBanner = QrScanBannerState(
-                    isSuccess = false,
-                    title = "QR Tidak Cocok",
-                    subtitle = result.reason
-                )
+            newlyMatched.forEach { m ->
+                onAttendanceScanned(m, effectiveStatus, timeText, lateMin, noteText)
+                scannedInSession.add(0, Triple(m, shortTime, effectiveStatus))
             }
+            val head = newlyMatched.last()
+            val accent = if (isLate) Color(0xFFF59E0B) else Color(QrAttendanceManager.distinctAccentColorInt(head.id))
+            val spoken = if (isLate && lateMin > 0) {
+                "${newlyMatched.size} petugas terlambat $lateMin menit"
+            } else {
+                "${newlyMatched.size} petugas hadir pukul $shortTime"
+            }
+            feedbackEngine.trigger(
+                type = ScanFeedbackType.NEW_BATCH,
+                personKey = head.id,
+                spokenText = spoken,
+                voiceEnabled = latestVoice
+            )
+            lastBanner = QrScanBannerState(
+                isSuccess = true,
+                isDuplicate = false,
+                title = if (isLate) "⚡ +${newlyMatched.size} Petugas TELAT (+${lateMin}m) • $shortTime" else "⚡ +${newlyMatched.size} Petugas Hadir • $shortTime",
+                subtitle = newlyMatched.joinToString(" • ") { it.officerName },
+                initials = "+${newlyMatched.size}",
+                accentColor = accent
+            )
         }
     }
 
@@ -243,9 +361,11 @@ fun QrAttendanceScannerDialog(
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 if (hasCameraPermission) {
-                    CameraQrPreview(
-                        torchEnabled = torchEnabled,
-                        onQrDetected = ::handleRawQr,
+                    MultiFormatCameraPreview(
+                        torchEnabled = torchEnabled && !useFrontCamera,
+                        useFrontCamera = useFrontCamera,
+                        zoomRatio = 1.0f,
+                        onBarcodesDetected = ::handleDetectedBatch,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -325,13 +445,13 @@ fun QrAttendanceScannerDialog(
                             )
                             Column {
                                 Text(
-                                    "Scan QR Absensi",
+                                    "Scan QR • $liveClockText",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White
                                 )
                                 Text(
-                                    "Sesi: $sessionDate • Hadir QR: ${scannedInSession.size}",
+                                    "Batas: ${attendanceTimePolicy.officerLateCutoff} • Hadir: ${scannedInSession.size}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFCBD5E1)
                                 )
@@ -339,21 +459,59 @@ fun QrAttendanceScannerDialog(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            color = if (voiceEnabled) Color(0xFF059669) else Color.Black.copy(alpha = 0.62f),
+                            shape = CircleShape
+                        ) {
+                            IconButton(
+                                onClick = { voiceEnabled = !voiceEnabled },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.RecordVoiceOver,
+                                    contentDescription = "Suara Sebut Nama",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                         if (hasCameraPermission) {
                             Surface(
-                                color = if (torchEnabled) Color(0xFFF59E0B) else Color.Black.copy(alpha = 0.62f),
+                                color = if (useFrontCamera) Color(0xFF38BDF8) else Color.Black.copy(alpha = 0.62f),
                                 shape = CircleShape
                             ) {
                                 IconButton(
-                                    onClick = { torchEnabled = !torchEnabled },
-                                    modifier = Modifier.testTag("qr_scanner_torch_btn")
+                                    onClick = {
+                                        useFrontCamera = !useFrontCamera
+                                        if (useFrontCamera) torchEnabled = false
+                                    },
+                                    modifier = Modifier.size(44.dp)
                                 ) {
                                     Icon(
-                                        if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
-                                        contentDescription = "Lampu Flash",
-                                        tint = if (torchEnabled) Color.Black else Color.White
+                                        Icons.Default.Cameraswitch,
+                                        contentDescription = "Ganti Kamera",
+                                        tint = if (useFrontCamera) Color.Black else Color.White,
+                                        modifier = Modifier.size(20.dp)
                                     )
+                                }
+                            }
+                            if (!useFrontCamera) {
+                                Surface(
+                                    color = if (torchEnabled) Color(0xFFF59E0B) else Color.Black.copy(alpha = 0.62f),
+                                    shape = CircleShape
+                                ) {
+                                    IconButton(
+                                        onClick = { torchEnabled = !torchEnabled },
+                                        modifier = Modifier.size(44.dp).testTag("qr_scanner_torch_btn")
+                                    ) {
+                                        Icon(
+                                            if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                            contentDescription = "Lampu Flash",
+                                            tint = if (torchEnabled) Color.Black else Color.White,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -419,36 +577,30 @@ fun QrAttendanceScannerDialog(
 
                     val banner = lastBanner
                     if (banner != null) {
-                        val bgColor = when {
-                            banner.isSuccess && !banner.isDuplicate -> Color(0xFF064E3B).copy(alpha = 0.94f)
-                            banner.isDuplicate -> Color(0xFF1E3A8A).copy(alpha = 0.94f)
-                            else -> Color(0xFF7F1D1D).copy(alpha = 0.94f)
-                        }
-                        val accent = when {
-                            banner.isSuccess && !banner.isDuplicate -> Color(0xFF34D399)
-                            banner.isDuplicate -> Color(0xFF93C5FD)
-                            else -> Color(0xFFFCA5A5)
-                        }
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = bgColor,
-                            border = BorderStroke(1.dp, accent.copy(alpha = 0.7f))
+                            color = Color(0xFF09101E).copy(alpha = 0.94f),
+                            border = BorderStroke(2.dp, banner.accentColor)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = when {
-                                        banner.isDuplicate -> Icons.Default.Info
-                                        banner.isSuccess -> Icons.Default.CheckCircle
-                                        else -> Icons.Default.ErrorOutline
-                                    },
-                                    contentDescription = null,
-                                    tint = accent,
-                                    modifier = Modifier.size(28.dp)
-                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = banner.accentColor,
+                                    modifier = Modifier.size(44.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            banner.initials,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         banner.title,
@@ -462,17 +614,28 @@ fun QrAttendanceScannerDialog(
                                         color = Color.White.copy(alpha = 0.85f)
                                     )
                                 }
+                                Icon(
+                                    imageVector = when {
+                                        banner.isDuplicate -> Icons.Default.Info
+                                        banner.isSuccess -> Icons.Default.CheckCircle
+                                        else -> Icons.Default.ErrorOutline
+                                    },
+                                    contentDescription = null,
+                                    tint = banner.accentColor,
+                                    modifier = Modifier.size(26.dp)
+                                )
                             }
                         }
                     }
 
                     if (scannedInSession.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(scannedInSession, key = { it.id }) { item ->
+                            items(scannedInSession, key = { it.first.id }) { (item, timeShort, statusVal) ->
+                                val isLate = statusVal.equals("Telat", true)
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = Color(0xFF065F46).copy(alpha = 0.88f),
-                                    border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.5f))
+                                    color = if (isLate) Color(0xFF92400E).copy(alpha = 0.90f) else Color(0xFF065F46).copy(alpha = 0.88f),
+                                    border = BorderStroke(1.dp, (if (isLate) Color(0xFFFBBF24) else Color(0xFF34D399)).copy(alpha = 0.6f))
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -482,11 +645,11 @@ fun QrAttendanceScannerDialog(
                                         Icon(
                                             Icons.Default.CheckCircle,
                                             contentDescription = null,
-                                            tint = Color(0xFF6EE7B7),
+                                            tint = if (isLate) Color(0xFFFDE68A) else Color(0xFF6EE7B7),
                                             modifier = Modifier.size(15.dp)
                                         )
                                         Text(
-                                            "${item.officerName} (${item.dutyRole})",
+                                            "${item.officerName} • $timeShort${if (isLate) " (Telat)" else ""}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color.White,
                                             fontWeight = FontWeight.SemiBold
@@ -532,68 +695,6 @@ fun QrAttendanceScannerDialog(
             }
         }
     }
-}
-
-@Composable
-private fun CameraQrPreview(
-    torchEnabled: Boolean,
-    onQrDetected: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val currentOnQrDetected by rememberUpdatedState(onQrDetected)
-
-    val cameraController = remember(context) {
-        LifecycleCameraController(context).apply {
-            cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-            setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
-        }
-    }
-
-    LaunchedEffect(torchEnabled) {
-        runCatching { cameraController.enableTorch(torchEnabled) }
-    }
-
-    DisposableEffect(lifecycleOwner, cameraController) {
-        val mainExecutor = ContextCompat.getMainExecutor(context)
-        val options = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        val scanner = BarcodeScanning.getClient(options)
-
-        val analyzer = MlKitAnalyzer(
-            listOf(scanner),
-            CameraController.COORDINATE_SYSTEM_VIEW_REFERENCED,
-            mainExecutor
-        ) { result ->
-            val barcodes = result.getValue(scanner)
-            val value = barcodes?.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
-            if (!value.isNullOrBlank()) {
-                currentOnQrDetected(value)
-            }
-        }
-
-        cameraController.setImageAnalysisAnalyzer(mainExecutor, analyzer)
-        cameraController.bindToLifecycle(lifecycleOwner)
-
-        onDispose {
-            cameraController.clearImageAnalysisAnalyzer()
-            cameraController.unbind()
-            runCatching { scanner.close() }
-        }
-    }
-
-    AndroidView(
-        factory = { ctx ->
-            PreviewView(ctx).apply {
-                scaleType = PreviewView.ScaleType.FILL_CENTER
-                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                controller = cameraController
-            }
-        },
-        modifier = modifier
-    )
 }
 
 @Composable

@@ -99,21 +99,25 @@ object AppsScriptClient {
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(35, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .build()
 
     suspend fun fetchAppData(): Result<RemoteAppData> = withContext(Dispatchers.IO) {
         runCatching {
             val request = Request.Builder()
-                .url("${CurriculumData.APPS_SCRIPT_URL}?action=getData&sheetId=${CurriculumData.GOOGLE_SHEET_ID}")
+                .url("${CurriculumData.APPS_SCRIPT_URL}?action=getData&sheetId=${CurriculumData.GOOGLE_SHEET_ID}&t=${System.currentTimeMillis()}")
+                .header("Cache-Control", "no-cache")
                 .get()
                 .build()
 
             client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
+                val body = response.body?.string().orEmpty().trim()
                 if (!response.isSuccessful) {
                     error("HTTP ${response.code}: Gagal menghubungi Google Apps Script.")
+                }
+                if (!body.startsWith("{")) {
+                    error("Respons server bukan JSON valid (pastikan Web App Apps Script dapat diakses 'Anyone').")
                 }
                 val root = JSONObject(body)
                 parseRemoteAppData(root)
@@ -195,9 +199,12 @@ object AppsScriptClient {
                 .build()
 
             client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
+                val raw = response.body?.string().orEmpty().trim()
                 if (!response.isSuccessful) {
                     error("HTTP ${response.code}: Gagal mengirim aksi $action")
+                }
+                if (!raw.startsWith("{")) {
+                    error("Server Apps Script mengembalikan halaman non-JSON untuk aksi $action.")
                 }
                 val parsed = JSONObject(raw)
                 if (!parsed.optBoolean("success", false)) {
@@ -235,27 +242,34 @@ object AppsScriptClient {
             }
         }
 
-        // Exam Data
+        // Exam Data (case-insensitive phase keys for robustness with manual sheet edits)
         val scoresMap = mutableMapOf<String, MutableMap<String, Pair<String, String>>>()
         val checksMap = mutableMapOf<String, MutableMap<String, Map<String, Boolean>>>()
         val examObj = dataObj.optJSONObject("examData")
+        val examKeyLookup = mutableMapOf<String, String>()
+        examObj?.keys()?.forEach { rawKey ->
+            examKeyLookup[rawKey.trim().lowercase()] = rawKey
+        }
         listOf("pra", "utama", "remidi").forEach { phase ->
             val pScores = mutableMapOf<String, Pair<String, String>>()
             val pChecks = mutableMapOf<String, Map<String, Boolean>>()
-            val phaseObj = examObj?.optJSONObject(phase)
+            val resolvedKey = examKeyLookup[phase] ?: phase
+            val phaseObj = examObj?.optJSONObject(resolvedKey)
             val scoresObj = phaseObj?.optJSONObject("scores")
-            scoresObj?.keys()?.forEach { studentId ->
-                val scObj = scoresObj.optJSONObject(studentId)
-                if (scObj != null) {
-                    val sc = scObj.optString("score", "")
-                    val bay = scObj.optString("bayan", "")
+            scoresObj?.keys()?.forEach { rawStudentId ->
+                val studentId = rawStudentId.trim()
+                val scObj = scoresObj.optJSONObject(rawStudentId)
+                if (scObj != null && studentId.isNotBlank()) {
+                    val sc = scObj.optString("score", "").trim()
+                    val bay = scObj.optString("bayan", "").trim()
                     pScores[studentId] = sc to bay
                 }
             }
             val checksObj = phaseObj?.optJSONObject("checks")
-            checksObj?.keys()?.forEach { studentId ->
-                val stuChecksObj = checksObj.optJSONObject(studentId)
-                if (stuChecksObj != null) {
+            checksObj?.keys()?.forEach { rawStudentId ->
+                val studentId = rawStudentId.trim()
+                val stuChecksObj = checksObj.optJSONObject(rawStudentId)
+                if (stuChecksObj != null && studentId.isNotBlank()) {
                     val m = mutableMapOf<String, Boolean>()
                     stuChecksObj.keys().forEach { sub ->
                         m[sub] = stuChecksObj.optBoolean(sub, false)
@@ -434,12 +448,37 @@ object AppsScriptClient {
         }
 
         // Absensi Petugas (optional)
+        val remotePolicy = com.example.domain.OperationalAnalyticsEngine.parseAttendanceTimePolicy(
+            settingsMap["attendance_time_policy_json"].orEmpty()
+        )
         val absensiList = mutableListOf<OfficerAttendanceRecord>()
         val absensiArr = dataObj.optJSONArray("absensiPetugasData")
         if (absensiArr != null) {
             for (i in 0 until absensiArr.length()) {
                 val obj = absensiArr.optJSONObject(i) ?: continue
                 val id = obj.optString("id").ifBlank { continue }
+                val status = obj.optString("status", "Hadir")
+                val notes = obj.optString("notes", "")
+                val recordedAt = obj.optLong("recordedAt", 0L)
+                val extractedTime = obj.optString("scanTimeText", "")
+                    .ifBlank { obj.optString("scanTime", "") }
+                    .ifBlank {
+                        Regex("(\\d{2}:\\d{2}(?::\\d{2})?)").find(notes)?.groupValues?.getOrNull(1).orEmpty()
+                    }
+                    .ifBlank {
+                        if (recordedAt > 0L && (status.equals("Hadir", true) || status.equals("Telat", true))) {
+                            java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("id", "ID")).format(java.util.Date(recordedAt))
+                        } else ""
+                    }
+                val computedLate = obj.optInt("lateMinutes", 0).let { rawLate ->
+                    if (rawLate > 0) rawLate
+                    else if (status.equals("Telat", true) && extractedTime.isNotBlank()) {
+                        com.example.domain.OperationalAnalyticsEngine.computeLateMinutes(
+                            extractedTime,
+                            remotePolicy.officerLateCutoff
+                        )
+                    } else 0
+                }
                 absensiList.add(
                     OfficerAttendanceRecord(
                         id = id,
@@ -451,11 +490,13 @@ object AppsScriptClient {
                         sessionDate = obj.optString("sessionDate", ""),
                         dayName = obj.optString("dayName", ""),
                         timeRange = obj.optString("timeRange", ""),
-                        status = obj.optString("status", "Hadir"),
+                        status = status,
                         substituteName = obj.optString("substituteName", ""),
-                        notes = obj.optString("notes", ""),
+                        notes = notes,
+                        scanTimeText = extractedTime,
+                        lateMinutes = computedLate,
                         recordedBy = obj.optString("recordedBy", ""),
-                        recordedAt = obj.optLong("recordedAt", 0L)
+                        recordedAt = recordedAt
                     )
                 )
             }
